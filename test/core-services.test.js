@@ -346,8 +346,12 @@ describe('@kne/fastify-task - core services', function () {
         targetId: 'target-2',
         targetType: 'document'
       });
-      await staleTask.update({ status: 'running', startedAt: new Date(Date.now() - 2 * 60 * 1000) });
-      await activeTask.update({ status: 'running', startedAt: new Date() });
+      await staleTask.update({
+        status: 'running',
+        startedAt: new Date(Date.now() - 2 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 2 * 60 * 1000)
+      });
+      await activeTask.update({ status: 'running', startedAt: new Date(), updatedAt: new Date() });
 
       const affectedCount = await fastify.task.services.resetAll({ staleOnly: true });
 
@@ -356,6 +360,32 @@ describe('@kne/fastify-task - core services', function () {
       expect(affectedCount).to.equal(1);
       expect(staleUpdated.status).to.equal('pending');
       expect(activeUpdated.status).to.equal('running');
+    });
+
+    it('should recover stale running tasks inside runner before claiming', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 1000, limit: 10 });
+      await fastify.ready();
+
+      const staleTask = await fastify.task.services.create({
+        type: 'test-type',
+        targetId: 'target-stale-runner',
+        targetType: 'document',
+        runnerType: 'system'
+      });
+      await staleTask.update({
+        status: 'running',
+        startedAt: new Date(Date.now() - 5 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 5 * 60 * 1000)
+      });
+
+      await fastify.task.services.runner();
+
+      const updated = await fastify.task.services.detail({ id: staleTask.id });
+      // 回收为 pending 后同轮会被 claim 再执行；最终不应卡在无心跳的 running
+      expect(updated.status).to.be.oneOf(['pending', 'running', 'success', 'failed']);
+      if (updated.status === 'running') {
+        expect(new Date(updated.updatedAt).getTime()).to.be.greaterThan(Date.now() - 60 * 1000);
+      }
     });
   });
 

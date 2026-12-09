@@ -13,7 +13,9 @@ module.exports = fp(async (fastify, options) => {
   const getRunningResetWhere = ({ staleOnly = false, before } = {}) => {
     const where = { status: 'running' };
     if (staleOnly) {
-      where[Op.or] = [{ startedAt: { [Op.lte]: before || getRunningRecoveryBefore() } }, { startedAt: null }];
+      const staleBefore = before || getRunningRecoveryBefore();
+      // 用 updatedAt 判定「无心跳」僵死任务：活着的执行会在 polling / heartbeat 中刷新 updatedAt；勿用 startedAt（长轮询会被误杀）
+      where[Op.or] = [{ updatedAt: { [Op.lte]: staleBefore } }, { startedAt: null }];
     }
     return where;
   };
@@ -69,11 +71,37 @@ module.exports = fp(async (fastify, options) => {
         timeoutTimer = setTimeout(() => reject(new Error(`任务执行超时(${ms}ms)`)), ms);
       });
 
+    // 执行中定期刷新 updatedAt 作心跳。注意：Sequelize Model.update({ updatedAt }) 会被忽略（affected=0），须实例 changed+save
+    const heartbeatMs = Math.min(Math.max(options.pollInterval || 10000, 5000), 30000);
+    const touchHeartbeat = async () => {
+      const row = await models.task.findByPk(task.id);
+      if (!row || row.status !== 'running') return;
+      const now = new Date();
+      if (typeof row.changed === 'function' && typeof row.save === 'function') {
+        row.set('updatedAt', now);
+        row.changed('updatedAt', true);
+        await row.save();
+        return;
+      }
+      await row.update({ updatedAt: now });
+    };
+    const heartbeatTimer = setInterval(() => {
+      touchHeartbeat().catch(err => {
+        fastify.log.warn({ err, taskId: task.id }, 'task heartbeat failed');
+      });
+    }, heartbeatMs);
+    if (typeof heartbeatTimer.unref === 'function') {
+      heartbeatTimer.unref();
+    }
+
     const executorPromise = context.executor({ type: task.type, scriptName: task.scriptName, task, log: addLog });
     const racePromise = options.taskTimeout > 0 ? Promise.race([executorPromise, createTimeout(options.taskTimeout)]) : executorPromise;
 
     return racePromise
-      .finally(() => clearTimeout(timeoutTimer))
+      .finally(() => {
+        clearTimeout(timeoutTimer);
+        clearInterval(heartbeatTimer);
+      })
       .then(async result => {
         if (result === false) {
           return;
@@ -204,6 +232,12 @@ module.exports = fp(async (fastify, options) => {
 
   const runner = async () => {
     await checkTimeout();
+
+    // 周期回收无心跳僵死 running（仅 onReady 不够：进程中途挂掉后不会再等下次启动）
+    const recoveredCount = await resetAll({ staleOnly: true });
+    if (recoveredCount > 0) {
+      fastify.log.info(`本轮回收 ${recoveredCount} 个无心跳 running 任务为 pending`);
+    }
 
     const runningTaskCount = await models.task.count({
       where: {
