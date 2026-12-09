@@ -87,8 +87,18 @@ describe('@kne/fastify-task - 插件启动与真实数据库', function () {
       await fastify.sequelize.instance.sync();
       const { task } = fastify.task.models;
       const base = { type: 'test-type', scriptName: 'index', targetId: '1', targetType: 'document', runnerType: 'system', status: 'running' };
-      await task.create(Object.assign({}, base, { input: { name: 'stale' }, startedAt: new Date(Date.now() - 2 * 60 * 60 * 1000) }));
+      const stale = await task.create(
+        Object.assign({}, base, {
+          input: { name: 'stale' },
+          startedAt: new Date(Date.now() - 2 * 60 * 60 * 1000)
+        })
+      );
       await task.create(Object.assign({}, base, { input: { name: 'fresh' }, startedAt: new Date() }));
+      // Sequelize 创建/update 常把 updatedAt 写成当前时间；直接写库模拟无心跳僵死任务
+      const tableName = typeof task.getTableName() === 'string' ? task.getTableName() : task.getTableName().tableName;
+      await fastify.sequelize.instance.query(`UPDATE ${tableName} SET updated_at = datetime('now', '-2 hours') WHERE id = ?`, {
+        replacements: [stale.id]
+      });
       await fastify.close();
     });
 

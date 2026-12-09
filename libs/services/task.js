@@ -128,7 +128,7 @@ module.exports = fp(async (fastify, options) => {
           reject(e);
         }
       };
-      setTimeout(executePolling, pollInterval);
+      executePolling();
     });
   };
 

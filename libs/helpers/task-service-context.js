@@ -472,7 +472,8 @@ const createContext = (fastify, options) => {
               reject(e);
             }
           };
-          setTimeout(executePolling, pollInterval);
+          // 立刻执行第一次轮询（写 pollResults / 刷新 updatedAt），后续再按 pollInterval 间隔；避免空等且进程重启前至少有一次心跳
+          executePolling();
         });
       },
       next: async currentContext => {

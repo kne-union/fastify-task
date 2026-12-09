@@ -19,7 +19,7 @@ module.exports = fp(
         pollInterval: 10000,
         /** 任务执行超时时间（毫秒），0 表示不超时，默认 1800000ms */
         taskTimeout: 30 * 60 * 1000,
-        /** 启动时仅恢复超出该时间窗口的 running 任务，避免多实例重启误重置正在执行的任务 */
+        /** 启动时按 updatedAt 心跳回收僵死 running：超时无刷新则视为进程已挂；勿与 startedAt 混淆 */
         recoverRunningTaskAfter: null,
         /** 是否在启动时恢复陈旧 running 任务 */
         recoverRunningTasksOnStart: true,
@@ -37,7 +37,8 @@ module.exports = fp(
     );
 
     if (options.recoverRunningTaskAfter == null) {
-      options.recoverRunningTaskAfter = options.taskTimeout > 0 ? options.taskTimeout : 30 * 60 * 1000;
+      // 默认约 3 个 pollInterval，至少 2 分钟：活任务轮询/心跳会刷新 updatedAt，死任务无刷新后可被启动恢复
+      options.recoverRunningTaskAfter = Math.max((options.pollInterval || 10000) * 3, 2 * 60 * 1000);
     }
 
     // 初始化 dirs：优先使用用户传入的 dirs，否则以 dir 为默认值，保证向后兼容

@@ -492,7 +492,7 @@ const signature = generateSignature({
 | `maxPollTimes`               | number        | 否   | `20`             | 最大轮询次数                                                                                               |
 | `pollInterval`               | number        | 否   | `10000`          | 轮询间隔（毫秒）                                                                                           |
 | `taskTimeout`                | number        | 否   | `1800000`        | 任务执行超时时间（毫秒），0 表示不超时                                                                     |
-| `recoverRunningTaskAfter`    | number / null | 否   | `null`           | 启动恢复 running 任务的陈旧阈值（毫秒）；未传时使用 `taskTimeout`，若 `taskTimeout` 为 0 则使用 `1800000`  |
+| `recoverRunningTaskAfter`    | number / null | 否   | `null`           | 启动恢复僵死 running 的无心跳阈值（毫秒，看 `updatedAt`）；未传时为 `max(pollInterval*3, 120000)`           |
 | `recoverRunningTasksOnStart` | boolean       | 否   | `true`           | 启动时是否恢复陈旧 running 任务                                                                            |
 | `retryBaseDelay`             | number        | 否   | `5000`           | 重试基础延迟（毫秒），实际延迟 = `retryBaseDelay * 2^(retryCount-1)`                                       |
 | `errorHandler`               | function      | 否   | -                | 全局错误处理函数，任务级 `errorHandler` 未配置或抛错时调用                                                 |
@@ -504,7 +504,7 @@ const signature = generateSignature({
 > **关键设计**：`dirs` 初始化逻辑 — 优先使用用户传入的 `dirs`，否则以 `dir` 为默认值；若 `dirs` 中不包含 `dir`，则将 `dir`
 > 插入 `dirs` 首位，保证向后兼容。
 
-> **关键设计**：`recoverRunningTasksOnStart` 只恢复陈旧 `running` 任务，避免多实例部署时某个实例重启误重置其他实例正在执行的任务。
+> **关键设计**：`recoverRunningTasksOnStart` 按 `updatedAt` 心跳判定僵死 `running`（执行中 polling / heartbeat 会刷新）；活着的任务不会因 `startedAt` 过久被误杀，进程挂掉且无心跳的任务可在短窗口内被启动恢复。
 
 #### HTTP 接口
 
@@ -1212,7 +1212,8 @@ module.exports = async (fastify, options, { task }) => {
 | -------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
 | 认领候选 | `runnerType = system`、`status = pending`、`startTime <= now` | 按 `priority DESC`、`startTime ASC` 查询候选任务                 |
 | 原子认领 | `id + runnerType + status + startTime` 条件更新               | 只有更新影响 1 行的任务会被当前实例执行                          |
-| 启动恢复 | `resetAll({ staleOnly: true })`                               | 启动时只恢复超过 `recoverRunningTaskAfter` 的陈旧 `running` 任务 |
+| 启动恢复 | `resetAll({ staleOnly: true })`                               | 启动时只恢复 `updatedAt` 超过 `recoverRunningTaskAfter` 的僵死 `running` |
+| 周期回收 | cron `runner` 内同样 `resetAll({ staleOnly: true })`          | 进程中途挂掉后不必再等下次启动；先回收再算 concurrency limit             |
 | 手动重置 | `resetAll()`                                                  | 不传 `staleOnly` 时会重置所有 `running` 任务                     |
 
 > **关键设计**：多实例部署时，任务执行前必须先认领；启动恢复默认只处理陈旧任务，避免误中断其他实例正在执行的任务。

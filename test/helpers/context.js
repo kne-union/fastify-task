@@ -102,7 +102,19 @@ const createTestContext = () => {
           updatedAt: data.updatedAt || new Date(),
           update: async function (updateData) {
             Object.assign(this, updateData);
-            this.updatedAt = new Date();
+            if (!Object.prototype.hasOwnProperty.call(updateData || {}, 'updatedAt')) {
+              this.updatedAt = new Date();
+            }
+            return this;
+          },
+          set: function (key, value) {
+            this[key] = value;
+          },
+          changed: function () {
+            return true;
+          },
+          save: async function () {
+            this.updatedAt = this.updatedAt || new Date();
             return this;
           },
           reload: async function () {
@@ -232,6 +244,9 @@ const createTestContext = () => {
         taskData.forEach(t => {
           if (matchWhere(t, where, Op)) {
             Object.assign(t, updateData);
+            if (!Object.prototype.hasOwnProperty.call(updateData || {}, 'updatedAt')) {
+              t.updatedAt = new Date();
+            }
             count++;
           }
         });
