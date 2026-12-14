@@ -1,6 +1,8 @@
 `@kne/fastify-task` 是一个 Fastify 插件，用于任务编排、执行状态追踪、结果回调、日志记录和统计分析。插件支持 **system 自动执行
 ** 与 **manual 手动完成** 两种模式，适合处理导出、同步、通知、外部异步回调等后台任务场景。
 
+> **MCP**：除任务列表查询（`GET …/list`）与重试（`POST …/retry`）外，其余 HTTP 接口 schema 带 `'x-mcp-deny': true`，配合 `@kne/fastify-mcp` 不进入 MCP catalog / allowlist。
+
 ### 核心架构与流程
 
 ```

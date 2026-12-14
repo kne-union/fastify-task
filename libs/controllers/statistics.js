@@ -11,6 +11,7 @@ module.exports = fp(async (fastify, options) => {
     {
       onRequest: options.getAuthenticate('statistics'),
       schema: {
+        'x-mcp-deny': true,
         tags: [TAG],
         summary: '获取任务统计概览',
         description: '按时间范围汇总已结束任务的数量、状态/类型/执行方式分布、每日与按小时趋势及耗时；不支持的 range 报错，其他查询异常时返回空统计',
@@ -38,6 +39,7 @@ module.exports = fp(async (fastify, options) => {
     {
       onRequest: options.getAuthenticate('statistics'),
       schema: {
+        'x-mcp-deny': true,
         tags: [TAG],
         summary: 'SSE实时推送任务统计数据',
         description: '以 text/event-stream 长连接按 interval 推送实时统计（当天各状态数量、执行中/等待中任务数等），客户端断开后停止',

@@ -27,6 +27,7 @@ module.exports = fp(async (fastify, options) => {
     {
       onRequest: options.getAuthenticate('write'),
       schema: {
+        'x-mcp-deny': true,
         tags: [TAG],
         summary: '创建任务',
         description: '创建一条 pending 状态的任务，到达开始时间后由定时器按优先级调度执行（system）或等待人工完成（manual）；type 必须是已注册的任务类型，返回新任务 ID',
@@ -173,6 +174,7 @@ module.exports = fp(async (fastify, options) => {
     {
       onRequest: options.getAuthenticate('write'),
       schema: {
+        'x-mcp-deny': true,
         tags: [TAG],
         summary: '手动完成任务',
         description: '人工把任务标记为成功或失败并记录完成人；成功时执行任务类型的完成回调，回调出错则转为失败；只有未结束的任务会被更新；只接受下列声明的字段，其它字段（如 context、userId）会被忽略',
@@ -219,6 +221,7 @@ module.exports = fp(async (fastify, options) => {
     {
       onRequest: options.getAuthenticate('write'),
       schema: {
+        'x-mcp-deny': true,
         tags: [TAG],
         summary: '取消任务',
         description: '把 pending / running 状态的任务置为 canceled：传 id 取消单个任务；同时传 targetId、targetType、type 时批量取消该目标下该类型的任务（优先于 id）；两种都没传报错',
@@ -289,6 +292,7 @@ module.exports = fp(async (fastify, options) => {
     `${options.prefix}/next`,
     {
       schema: {
+        'x-mcp-deny': true,
         tags: [CALLBACK_TAG],
         summary: '处理任务next',
         description: `外部服务回传 waiting 状态任务的执行结果：result 为 JSON 字符串，code 为 0 时任务成功（data 交给任务完成回调），否则任务失败；${SIGNATURE_HINT}。该接口不鉴权`,
@@ -321,6 +325,7 @@ module.exports = fp(async (fastify, options) => {
     `${options.prefix}/log`,
     {
       schema: {
+        'x-mcp-deny': true,
         tags: [CALLBACK_TAG],
         summary: '记录任务日志',
         description: `外部服务为任务追加一条日志，保存在任务 options.logs（新的在前，最多 100 条）；${SIGNATURE_HINT}。该接口不鉴权`,
@@ -366,6 +371,7 @@ module.exports = fp(async (fastify, options) => {
     `${options.prefix}/callback`,
     {
       schema: {
+        'x-mcp-deny': true,
         tags: [CALLBACK_TAG],
         summary: '任务回调',
         description: `外部服务回传任务结果：先把回调内容记入任务日志，code 为 0 时任务成功（data 作为输出），否则任务失败（message 作为错误）；code 为 0 且传了小于 100 的 progress 时只上报进度（更新任务 progress 并记日志，任务保持原状态）；任务已结束后再回调返回 409；${SIGNATURE_HINT}。该接口不鉴权`,
