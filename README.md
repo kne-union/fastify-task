@@ -15,6 +15,8 @@ npm i --save @kne/fastify-task
 `@kne/fastify-task` 是一个 Fastify 插件，用于任务编排、执行状态追踪、结果回调、日志记录和统计分析。插件支持 **system 自动执行
 ** 与 **manual 手动完成** 两种模式，适合处理导出、同步、通知、外部异步回调等后台任务场景。
 
+> **MCP**：除任务列表查询（`GET …/list`）与重试（`POST …/retry`）外，其余 HTTP 接口 schema 带 `'x-mcp-deny': true`，配合 `@kne/fastify-mcp` 不进入 MCP catalog / allowlist。
+
 #### 核心架构与流程
 
 ```
@@ -72,7 +74,7 @@ pending（待执行）
 | -------- | --------------------------- | -------------------------------------------------------------------------------- |
 | 并发上限 | 每次 `runner()` 执行        | 当前 `running` 系统任务数达到 `limit` 时不再认领新任务                           |
 | 原子认领 | 查询到候选 `pending` 任务后 | 通过 `id + runnerType + status + startTime` 条件更新为 `running`，认领失败则跳过 |
-| 启动恢复 | Fastify `onReady`           | 默认只将超过 `recoverRunningTaskAfter` 的陈旧 `running` 任务恢复为 `pending`     |
+| 启动恢复 | Fastify `onReady`           | 按 `updatedAt` 心跳回收僵死 `running`（默认窗口 `max(pollInterval*3, 120000)`） |
 | 手动重置 | 调用 `services.resetAll()`  | 不传 `staleOnly` 时会将所有 `running` 任务重置为 `pending`                       |
 
 #### 主要特性
