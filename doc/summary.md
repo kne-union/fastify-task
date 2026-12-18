@@ -60,7 +60,7 @@ pending（待执行）
 | -------- | --------------------------- | -------------------------------------------------------------------------------- |
 | 并发上限 | 每次 `runner()` 执行        | 当前 `running` 系统任务数达到 `limit` 时不再认领新任务                           |
 | 原子认领 | 查询到候选 `pending` 任务后 | 通过 `id + runnerType + status + startTime` 条件更新为 `running`，认领失败则跳过 |
-| 启动恢复 | Fastify `onReady`           | 按 `updatedAt` 心跳回收僵死 `running`（默认窗口 `max(pollInterval*3, 120000)`） |
+| 僵死回收 | onReady + 每次 runner       | 无心跳超时默认直接 `failed`；类型可开指数退避重试（默认窗口 1h） |
 | 手动重置 | 调用 `services.resetAll()`  | 不传 `staleOnly` 时会将所有 `running` 任务重置为 `pending`                       |
 
 ### 主要特性

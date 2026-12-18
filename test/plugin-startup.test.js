@@ -111,13 +111,19 @@ describe('@kne/fastify-task - 插件启动与真实数据库', function () {
       return Object.fromEntries(tasks.map(item => [item.input.name, item.status]));
     };
 
-    it('should reset only stale running tasks on ready', async () => {
-      const { fastify } = await createApp({ storage, taskOptions: { cronTime: '*/1 * * * *', taskTimeout: 60 * 60 * 1000 } });
+    it('should fail only stale running tasks on ready by default', async () => {
+      const { fastify } = await createApp({
+        storage,
+        taskOptions: {
+          cronTime: '*/1 * * * *',
+          taskTimeout: 60 * 60 * 1000
+        }
+      });
       await fastify.ready();
       const statusByName = await getStatusByName(fastify);
       await fastify.close();
 
-      expect(statusByName).to.deep.equal({ stale: 'pending', fresh: 'running' });
+      expect(statusByName).to.deep.equal({ stale: 'failed', fresh: 'running' });
     });
 
     it('should keep running tasks when recoverRunningTasksOnStart is false', async () => {

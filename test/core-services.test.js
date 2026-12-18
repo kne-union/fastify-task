@@ -332,7 +332,7 @@ describe('@kne/fastify-task - core services', function () {
       expect(result.totalCount).to.equal(2);
     });
 
-    it('should reset only stale running tasks when staleOnly is true', async () => {
+    it('should fail stale running tasks by default without retry', async () => {
       fastify = await createFastify({ recoverRunningTaskAfter: 60 * 1000 });
       await fastify.ready();
 
@@ -358,11 +358,124 @@ describe('@kne/fastify-task - core services', function () {
       const staleUpdated = await fastify.task.services.detail({ id: staleTask.id });
       const activeUpdated = await fastify.task.services.detail({ id: activeTask.id });
       expect(affectedCount).to.equal(1);
-      expect(staleUpdated.status).to.equal('pending');
+      expect(staleUpdated.status).to.equal('failed');
+      expect(String(staleUpdated.error || '')).to.match(/超时|无心跳/);
       expect(activeUpdated.status).to.equal('running');
     });
 
-    it('should recover stale running tasks inside runner before claiming', async () => {
+    it('should reschedule with exponential backoff when recoverRunningMaxRetries > 0', async () => {
+      fastify = await createFastify({
+        recoverRunningTaskAfter: 60 * 1000,
+        recoverRunningMaxRetries: 5
+      });
+      await fastify.ready();
+
+      const staleTask = await fastify.task.services.create({
+        type: 'test-type',
+        targetId: 'target-backoff',
+        targetType: 'document'
+      });
+      const before = Date.now();
+      await staleTask.update({
+        status: 'running',
+        startedAt: new Date(Date.now() - 2 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 2 * 60 * 1000)
+      });
+
+      const affectedCount = await fastify.task.services.resetAll({ staleOnly: true });
+      const updated = await fastify.task.services.detail({ id: staleTask.id });
+      expect(affectedCount).to.equal(1);
+      expect(updated.status).to.equal('pending');
+      expect(updated.retryCount).to.equal(1);
+      expect(new Date(updated.startTime).getTime()).to.be.at.least(before + 60 * 1000);
+    });
+
+    it('should fail stale running task after recoverRunningMaxRetries', async () => {
+      fastify = await createFastify({
+        recoverRunningTaskAfter: 60 * 1000,
+        recoverRunningMaxRetries: 1
+      });
+      await fastify.ready();
+
+      const staleTask = await fastify.task.services.create({
+        type: 'test-type',
+        targetId: 'target-recover-max',
+        targetType: 'document'
+      });
+      await staleTask.update({
+        status: 'running',
+        retryCount: 1,
+        startedAt: new Date(Date.now() - 2 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 2 * 60 * 1000)
+      });
+
+      const affectedCount = await fastify.task.services.resetAll({ staleOnly: true });
+      const updated = await fastify.task.services.detail({ id: staleTask.id });
+      expect(affectedCount).to.equal(1);
+      expect(updated.status).to.equal('failed');
+      expect(updated.retryCount).to.equal(2);
+      expect(String(updated.error || '')).to.match(/超时|无心跳/);
+    });
+
+    it('should use per-type recover policy over global default', async () => {
+      fastify = await createFastify({
+        recoverRunningTaskAfter: 60 * 60 * 1000,
+        task: {
+          'retry-recover-type': {
+            handler: async ({ result }) => result,
+            recoverRunningTaskAfter: 60 * 1000,
+            recoverRunningMaxRetries: 3
+          }
+        }
+      });
+      await fastify.ready();
+
+      const retryTask = await fastify.task.services.create({
+        type: 'retry-recover-type',
+        targetId: 'target-retry',
+        targetType: 'document'
+      });
+      const longTask = await fastify.task.services.create({
+        type: 'test-type',
+        targetId: 'target-long',
+        targetType: 'document'
+      });
+      const staleAt = new Date(Date.now() - 5 * 60 * 1000);
+      await retryTask.update({ status: 'running', startedAt: staleAt, updatedAt: staleAt });
+      await longTask.update({ status: 'running', startedAt: staleAt, updatedAt: staleAt });
+
+      const affectedCount = await fastify.task.services.resetAll({ staleOnly: true });
+
+      const retryUpdated = await fastify.task.services.detail({ id: retryTask.id });
+      const longUpdated = await fastify.task.services.detail({ id: longTask.id });
+      expect(affectedCount).to.equal(1);
+      expect(retryUpdated.status).to.equal('pending');
+      expect(retryUpdated.retryCount).to.equal(1);
+      expect(longUpdated.status).to.equal('running');
+    });
+
+    it('should not recover waiting tasks as stale running', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 1000 });
+      await fastify.ready();
+
+      const waitingTask = await fastify.task.services.create({
+        type: 'test-type',
+        targetId: 'target-waiting',
+        targetType: 'document'
+      });
+      await waitingTask.update({
+        status: 'waiting',
+        startedAt: new Date(Date.now() - 2 * 60 * 1000),
+        updatedAt: new Date(Date.now() - 2 * 60 * 1000)
+      });
+
+      const affectedCount = await fastify.task.services.resetAll({ staleOnly: true });
+      const updated = await fastify.task.services.detail({ id: waitingTask.id });
+      expect(affectedCount).to.equal(0);
+      expect(updated.status).to.equal('waiting');
+    });
+
+    it('should fail stale running tasks inside runner by default', async () => {
       fastify = await createFastify({ recoverRunningTaskAfter: 60 * 1000, limit: 10 });
       await fastify.ready();
 
@@ -381,11 +494,28 @@ describe('@kne/fastify-task - core services', function () {
       await fastify.task.services.runner();
 
       const updated = await fastify.task.services.detail({ id: staleTask.id });
-      // 回收为 pending 后同轮会被 claim 再执行；最终不应卡在无心跳的 running
-      expect(updated.status).to.be.oneOf(['pending', 'running', 'success', 'failed']);
-      if (updated.status === 'running') {
-        expect(new Date(updated.updatedAt).getTime()).to.be.greaterThan(Date.now() - 60 * 1000);
-      }
+      expect(updated.status).to.equal('failed');
+    });
+  });
+
+  describe('服务功能测试 - return false 进入 waiting', () => {
+    it('should move bare return false tasks to waiting instead of stuck running', async () => {
+      fastify = await createFastify();
+      await fastify.ready();
+
+      const task = await fastify.task.services.create({
+        type: 'wait-false-type',
+        targetId: 'target-wait-false',
+        targetType: 'document',
+        runnerType: 'system'
+      });
+
+      const claimed = await fastify.task.services.claimTask(task);
+      expect(claimed).to.exist;
+      await fastify.task.services.processSystemTask(claimed, { claimed: true });
+
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('waiting');
     });
   });
 

@@ -329,7 +329,8 @@ const createTestContext = () => {
     };
     app.log = mockLog;
 
-    // 创建 task 命名空间
+    // 创建 task 命名空间（options.task 与默认类型合并，避免测试覆盖整表）
+    const { task: taskOverrides, ...restOptions } = options;
     const taskOptions = {
       dbTableNamePrefix: 't_',
       prefix: '/api/task',
@@ -367,11 +368,15 @@ const createTestContext = () => {
         },
         'polling-pending-type': async ({ task, result }) => {
           return result;
-        }
+        },
+        'wait-false-type': async ({ task, result }) => {
+          return result;
+        },
+        ...(taskOverrides || {})
       },
       getUserModel: () => mockUserModel,
       getAuthenticate: () => [mockAuthenticate.user, mockAuthenticate.admin],
-      ...options
+      ...restOptions
     };
 
     // 初始化 dirs：与 index.js 保持一致
