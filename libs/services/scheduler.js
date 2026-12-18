@@ -5,23 +5,67 @@ module.exports = fp(async (fastify, options) => {
   const context = getTaskServiceContext(fastify, options);
   const { models, Op } = context;
 
-  const getRunningRecoveryBefore = () => {
-    const recoverAfter = Number.isInteger(options.recoverRunningTaskAfter) && options.recoverRunningTaskAfter >= 0 ? options.recoverRunningTaskAfter : 30 * 60 * 1000;
-    return new Date(Date.now() - recoverAfter);
+  const getRunningResetWhere = () => ({ status: 'running' });
+
+  const isStaleRunningTask = (task, now = Date.now()) => {
+    if (!task || task.status !== 'running') return false;
+    if (task.startedAt == null) return true;
+    const recoverAfter = context.resolveRecoverRunningTaskAfter(task);
+    if (recoverAfter === 0) return true;
+    const updatedAt = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
+    return now - updatedAt >= recoverAfter;
   };
 
-  const getRunningResetWhere = ({ staleOnly = false, before } = {}) => {
-    const where = { status: 'running' };
-    if (staleOnly) {
-      const staleBefore = before || getRunningRecoveryBefore();
-      // 用 updatedAt 判定「无心跳」僵死任务：活着的执行会在 polling / heartbeat 中刷新 updatedAt；勿用 startedAt（长轮询会被误杀）
-      where[Op.or] = [{ updatedAt: { [Op.lte]: staleBefore } }, { startedAt: null }];
-    }
-    return where;
-  };
-
+  /** 全量重置：running → pending。僵死回收：无心跳超时 → 指数退避重试，超限则 failed（超时） */
   const resetAll = async (props = {}) => {
-    const [affectedCount] = await models.task.update({ status: 'pending' }, { where: getRunningResetWhere(props) });
+    if (!props.staleOnly) {
+      const [affectedCount] = await models.task.update({ status: 'pending' }, { where: getRunningResetWhere(props) });
+      return affectedCount;
+    }
+
+    const candidates = await models.task.findAll({ where: getRunningResetWhere(props) });
+    const now = Date.now();
+    let affectedCount = 0;
+
+    for (const task of candidates) {
+      if (!isStaleRunningTask(task, now)) continue;
+
+      const policy = context.resolveRecoverRunningPolicy(task);
+      const currentRetryCount = (task.retryCount || 0) + 1;
+      const elapsed = task.updatedAt ? now - new Date(task.updatedAt).getTime() : null;
+      const timeoutHint = `无心跳已超过 ${policy.after}ms${elapsed != null ? `（实际 ${elapsed}ms）` : ''}`;
+
+      if (currentRetryCount <= policy.maxRetries) {
+        const backoffDelay = policy.baseDelay * Math.pow(2, currentRetryCount - 1);
+        const scheduled = await context.updateTaskByStatus({
+          task,
+          allowedStatuses: ['running'],
+          updateData: {
+            status: 'pending',
+            retryCount: currentRetryCount,
+            error: `任务超时：${timeoutHint}，第 ${currentRetryCount}/${policy.maxRetries} 次重试，${backoffDelay}ms 后执行`,
+            startTime: new Date(now + backoffDelay),
+            completedAt: null
+          }
+        });
+        if (scheduled) {
+          affectedCount += 1;
+          fastify.log.info(`任务 ${task.id} 无心跳超时回收，第 ${currentRetryCount} 次重试，${backoffDelay}ms 后执行`);
+        }
+        continue;
+      }
+
+      const failed = await context.failTask({
+        task,
+        error: `任务超时：${timeoutHint}，已超过最大重试次数(${policy.maxRetries})`,
+        updateData: { retryCount: currentRetryCount, completedAt: new Date(now) }
+      });
+      if (failed) {
+        affectedCount += 1;
+        fastify.log.warn(`任务 ${task.id} 无心跳超时且重试耗尽（窗口 ${policy.after}ms），标记 failed`);
+      }
+    }
+
     return affectedCount;
   };
 
@@ -104,6 +148,15 @@ module.exports = fp(async (fastify, options) => {
       })
       .then(async result => {
         if (result === false) {
+          // next() 已置 waiting；裸 return false 时补成 waiting，避免卡在 running 被无心跳超时误杀
+          const row = await models.task.findByPk(task.id);
+          if (row && row.status === 'running') {
+            await context.updateTaskByStatus({
+              task: row,
+              allowedStatuses: ['running'],
+              updateData: { status: 'waiting' }
+            });
+          }
           return;
         }
         await context.finalizeSuccess({ task, output: result });

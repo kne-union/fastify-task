@@ -19,11 +19,13 @@ module.exports = fp(
         pollInterval: 10000,
         /** 任务执行超时时间（毫秒），0 表示不超时，默认 1800000ms */
         taskTimeout: 30 * 60 * 1000,
-        /** 启动时按 updatedAt 心跳回收僵死 running：超时无刷新则视为进程已挂；勿与 startedAt 混淆 */
+        /** 按 updatedAt 心跳判定僵死 running；勿与 startedAt / 任务 timeout 混淆。类型声明可覆盖。同时作为僵死重试退避起点 */
         recoverRunningTaskAfter: null,
-        /** 是否在启动时恢复陈旧 running 任务 */
+        /** 无心跳僵死回收最大重试次数（与 error 重试共用 retryCount）；全局默认 0=不重试直接 failed。类型可覆盖 */
+        recoverRunningMaxRetries: 0,
+        /** 是否在启动/周期 runner 中处理陈旧 running 任务 */
         recoverRunningTasksOnStart: true,
-        /** 重试基础延迟（毫秒），实际延迟 = retryBaseDelay * 2^(retryCount-1) */
+        /** 执行异常重试基础延迟（毫秒），实际延迟 = retryBaseDelay * 2^(retryCount-1) */
         retryBaseDelay: 5000,
         getUserModel: () => {
           return fastify.account.models.user;
@@ -37,8 +39,11 @@ module.exports = fp(
     );
 
     if (options.recoverRunningTaskAfter == null) {
-      // 默认约 3 个 pollInterval，至少 2 分钟：活任务轮询/心跳会刷新 updatedAt，死任务无刷新后可被启动恢复
-      options.recoverRunningTaskAfter = Math.max((options.pollInterval || 10000) * 3, 2 * 60 * 1000);
+      // 默认 1 小时：活任务轮询/心跳会刷新 updatedAt；超时无心跳则进入僵死回收（以该窗口为退避起点指数重试，超限 failed）
+      options.recoverRunningTaskAfter = 60 * 60 * 1000;
+    }
+    if (!Number.isInteger(options.recoverRunningMaxRetries) || options.recoverRunningMaxRetries < 0) {
+      options.recoverRunningMaxRetries = 0;
     }
 
     // 初始化 dirs：优先使用用户传入的 dirs，否则以 dir 为默认值，保证向后兼容

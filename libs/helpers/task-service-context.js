@@ -105,12 +105,18 @@ const createContext = (fastify, options) => {
     return namespace === mainNamespace ? taskName : `${namespace}.${taskName}`;
   };
 
+  const assertNonNegativeInteger = (taskName, field, value) => {
+    if (value != null && (!Number.isInteger(value) || value < 0)) {
+      throw new Error(`任务 ${taskName} 的 ${field} 必须是非负整数`);
+    }
+  };
+
   const normalizeTaskConfig = (taskName, config) => {
     if (typeof config === 'function') {
       return { handler: config };
     }
     if (config && typeof config === 'object' && !Array.isArray(config)) {
-      const { handler, errorHandler, cancelHandler, next } = config;
+      const { handler, errorHandler, cancelHandler, next, recoverRunningTaskAfter, recoverRunningMaxRetries } = config;
       if (handler != null && typeof handler !== 'function') {
         throw new Error(`任务 ${taskName} 的 handler 必须是一个函数`);
       }
@@ -120,7 +126,16 @@ const createContext = (fastify, options) => {
       if (cancelHandler != null && typeof cancelHandler !== 'function') {
         throw new Error(`任务 ${taskName} 的 cancelHandler 必须是一个函数`);
       }
-      return { handler, errorHandler, cancelHandler, next };
+      assertNonNegativeInteger(taskName, 'recoverRunningTaskAfter', recoverRunningTaskAfter);
+      assertNonNegativeInteger(taskName, 'recoverRunningMaxRetries', recoverRunningMaxRetries);
+      return {
+        handler,
+        errorHandler,
+        cancelHandler,
+        next,
+        recoverRunningTaskAfter,
+        recoverRunningMaxRetries
+      };
     }
     throw new Error(`任务 ${taskName} 的 handler 必须是一个函数`);
   };
@@ -141,7 +156,9 @@ const createContext = (fastify, options) => {
       handler: normalizedConfig.handler,
       errorHandler: normalizedConfig.errorHandler,
       cancelHandler: normalizedConfig.cancelHandler,
-      next: normalizedConfig.next
+      next: normalizedConfig.next,
+      recoverRunningTaskAfter: normalizedConfig.recoverRunningTaskAfter,
+      recoverRunningMaxRetries: normalizedConfig.recoverRunningMaxRetries
     };
     options.taskRegistry[registryKey] = declaration;
     if (syncLegacyTask && declaration.handler) {
@@ -257,6 +274,33 @@ const createContext = (fastify, options) => {
     if (legacyConfig && typeof legacyConfig === 'object' && Object.prototype.hasOwnProperty.call(legacyConfig, 'next')) return legacyConfig.next;
     return declaration.next;
   };
+
+  const getLegacyTaskObjectConfig = declaration => {
+    if (!declaration) return null;
+    const legacyConfig = options.task[declaration.type] || (declaration.namespace === mainNamespace ? options.task[declaration.taskName] : null);
+    return legacyConfig && typeof legacyConfig === 'object' && !Array.isArray(legacyConfig) ? legacyConfig : null;
+  };
+
+  const pickNonNegativeInteger = (...candidates) => {
+    for (const value of candidates) {
+      if (Number.isInteger(value) && value >= 0) return value;
+    }
+    return null;
+  };
+
+  /** 僵死回收策略：类型声明优先，否则全局，再否则内置默认。退避起点即 after，无时间封顶（靠 maxRetries） */
+  const resolveRecoverRunningPolicy = task => {
+    const declaration = resolveTaskDeclaration(task.type);
+    const legacy = getLegacyTaskObjectConfig(declaration);
+    const after = pickNonNegativeInteger(legacy?.recoverRunningTaskAfter, declaration?.recoverRunningTaskAfter, options.recoverRunningTaskAfter, 60 * 60 * 1000);
+    return {
+      after,
+      maxRetries: pickNonNegativeInteger(legacy?.recoverRunningMaxRetries, declaration?.recoverRunningMaxRetries, options.recoverRunningMaxRetries, 0),
+      baseDelay: after
+    };
+  };
+
+  const resolveRecoverRunningTaskAfter = task => resolveRecoverRunningPolicy(task).after;
 
   const cloneJsonValue = value => {
     if (value == null) return value;
@@ -576,6 +620,8 @@ const createContext = (fastify, options) => {
     registerTaskDeclaration,
     getTaskDeclaration,
     resolveTaskDeclaration,
+    resolveRecoverRunningTaskAfter,
+    resolveRecoverRunningPolicy,
     detail,
     failTask,
     handleTaskCancel,

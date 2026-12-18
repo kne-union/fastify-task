@@ -32,8 +32,9 @@ pending（待执行）
         ↓
       running（执行中）
         ├→ executor 正常完成 → handler → next task → success
-        ├→ executor 调用 next() → waiting
+        ├→ executor 调用 next() / 裸 return false → waiting（等外部 callback）
         ├→ executor 异常 → retry / failed
+        ├→ 无心跳超过 recoverRunningTaskAfter → 指数退避重试 / 超限 failed（超时）
         └→ waiting → processNext / callbackWithSignature → handler → next task → success / failed
 ```
 
@@ -74,7 +75,7 @@ pending（待执行）
 | -------- | --------------------------- | -------------------------------------------------------------------------------- |
 | 并发上限 | 每次 `runner()` 执行        | 当前 `running` 系统任务数达到 `limit` 时不再认领新任务                           |
 | 原子认领 | 查询到候选 `pending` 任务后 | 通过 `id + runnerType + status + startTime` 条件更新为 `running`，认领失败则跳过 |
-| 启动恢复 | Fastify `onReady`           | 按 `updatedAt` 心跳回收僵死 `running`（默认窗口 `max(pollInterval*3, 120000)`） |
+| 僵死回收 | onReady + 每次 runner       | 无心跳超时默认直接 `failed`；类型可开指数退避重试（默认窗口 1h） |
 | 手动重置 | 调用 `services.resetAll()`  | 不传 `staleOnly` 时会将所有 `running` 任务重置为 `pending`                       |
 
 #### 主要特性
@@ -120,7 +121,10 @@ fastify.register(require('@kne/fastify-task'), {
       },
       errorHandler: async ({ task, error }) => {
         // 可选：当前任务类型自己的错误处理
-      }
+      },
+      // 可选：覆盖全局无心跳僵死回收策略（退避起点 = recoverRunningTaskAfter）
+      recoverRunningTaskAfter: 2 * 60 * 60 * 1000,
+      recoverRunningMaxRetries: 3
     }
   }
 });
@@ -128,8 +132,8 @@ fastify.register(require('@kne/fastify-task'), {
 
 ##### 任务声明与命名空间
 
-任务类型可以由主项目注册时的 `task` 配置声明，也可以由其他插件通过 `append` 动态声明。声明对象支持 `handler`、`errorHandler` 和
-`next`，其中 `handler` 可省略；只要任务类型已经声明并存在对应执行脚本，就可以创建和执行任务。
+任务类型可以由主项目注册时的 `task` 配置声明，也可以由其他插件通过 `append` 动态声明。声明对象支持 `handler`、`errorHandler`、
+`next` 以及僵死回收字段（`recoverRunningTaskAfter` / `recoverRunningMaxRetries`），其中 `handler` 可省略；只要任务类型已经声明并存在对应执行脚本，就可以创建和执行任务。
 
 | 声明来源      | 默认命名空间   | 任务名解析规则                                                  |
 | ------------- | -------------- | --------------------------------------------------------------- |
@@ -494,8 +498,9 @@ const signature = generateSignature({
 | `maxPollTimes`               | number        | 否   | `20`             | 最大轮询次数                                                                                               |
 | `pollInterval`               | number        | 否   | `10000`          | 轮询间隔（毫秒）                                                                                           |
 | `taskTimeout`                | number        | 否   | `1800000`        | 任务执行超时时间（毫秒），0 表示不超时                                                                     |
-| `recoverRunningTaskAfter`    | number / null | 否   | `null`           | 启动恢复僵死 running 的无心跳阈值（毫秒，看 `updatedAt`）；未传时为 `max(pollInterval*3, 120000)`           |
-| `recoverRunningTasksOnStart` | boolean       | 否   | `true`           | 启动时是否恢复陈旧 running 任务                                                                            |
+| `recoverRunningTaskAfter`    | number / null | 否   | `null`           | 僵死 running 无心跳窗口（毫秒，看 `updatedAt`）；未传默认 **1 小时**；同时作为指数退避起点。类型声明可覆盖 |
+| `recoverRunningMaxRetries`   | number        | 否   | `0`              | 无心跳回收最大重试次数（与任务 `retryCount` 共用）；全局默认 **0=不重试直接 failed**。类型可覆盖 |
+| `recoverRunningTasksOnStart` | boolean       | 否   | `true`           | 启动/周期 runner 是否处理陈旧 running 任务                                                                   |
 | `retryBaseDelay`             | number        | 否   | `5000`           | 重试基础延迟（毫秒），实际延迟 = `retryBaseDelay * 2^(retryCount-1)`                                       |
 | `errorHandler`               | function      | 否   | -                | 全局错误处理函数，任务级 `errorHandler` 未配置或抛错时调用                                                 |
 | `cancelHandler`              | function      | 否   | -                | 全局取消处理函数，任务级 `cancelHandler` 未配置时调用，任务被取消后触发                                    |
@@ -506,7 +511,7 @@ const signature = generateSignature({
 > **关键设计**：`dirs` 初始化逻辑 — 优先使用用户传入的 `dirs`，否则以 `dir` 为默认值；若 `dirs` 中不包含 `dir`，则将 `dir`
 > 插入 `dirs` 首位，保证向后兼容。
 
-> **关键设计**：`recoverRunningTasksOnStart` 按 `updatedAt` 心跳判定僵死 `running`（执行中 polling / heartbeat 会刷新）；活着的任务不会因 `startedAt` 过久被误杀，进程挂掉且无心跳的任务可在短窗口内被启动恢复。
+> **关键设计**：按 `updatedAt` 心跳判定僵死 `running`（执行中 polling / heartbeat 会刷新）；活任务不会因 `startedAt` 过久被误杀。无心跳超过窗口后 **指数退避** 重入 `pending`：延迟 = `recoverRunningTaskAfter * 2^(retryCount-1)`（无时间封顶），计入 `retryCount`；超过 `recoverRunningMaxRetries` 则 `failed`（超时）。窗口与最大重试次数可在类型声明覆盖。脚本 `return false` 且未调用 `next()` 时落到 `waiting`。与任务实例字段 `timeout`（按 `startedAt` 总时长）相互独立。
 
 #### HTTP 接口
 
@@ -1208,17 +1213,17 @@ module.exports = async (fastify, options, { task }) => {
 > **关键设计**：`taskTimeout`（全局配置）和 `timeout`（任务级别）均使用毫秒作为单位。全局 `taskTimeout` 在 executor 执行时通过
 > `Promise.race` 控制；任务 `timeout` 字段在 cron 轮询时检测。
 
-##### 任务认领与启动恢复
+##### 任务认领与僵死回收
 
 | 机制     | 表达式 / 条件                                                 | 说明                                                             |
 | -------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
 | 认领候选 | `runnerType = system`、`status = pending`、`startTime <= now` | 按 `priority DESC`、`startTime ASC` 查询候选任务                 |
 | 原子认领 | `id + runnerType + status + startTime` 条件更新               | 只有更新影响 1 行的任务会被当前实例执行                          |
-| 启动恢复 | `resetAll({ staleOnly: true })`                               | 启动时只恢复 `updatedAt` 超过 `recoverRunningTaskAfter` 的僵死 `running` |
-| 周期回收 | cron `runner` 内同样 `resetAll({ staleOnly: true })`          | 进程中途挂掉后不必再等下次启动；先回收再算 concurrency limit             |
-| 手动重置 | `resetAll()`                                                  | 不传 `staleOnly` 时会重置所有 `running` 任务                     |
+| 僵死回收 | `resetAll({ staleOnly: true })`                               | 按类型/全局策略判定无心跳 `running`：退避重试或超限 `failed`     |
+| 周期回收 | cron `runner` 内同样 `resetAll({ staleOnly: true })`          | 进程中途挂掉后不必再等下次启动；先回收再算 concurrency limit     |
+| 手动重置 | `resetAll()`                                                  | 不传 `staleOnly` 时会将所有 `running` 重置为 `pending`           |
 
-> **关键设计**：多实例部署时，任务执行前必须先认领；启动恢复默认只处理陈旧任务，避免误中断其他实例正在执行的任务。
+> **关键设计**：多实例部署时，任务执行前必须先认领；僵死回收只处理无心跳超时的 `running`，活任务有心跳不会被误杀。
 
 ##### 父子任务依赖
 
