@@ -7,11 +7,35 @@ const TERMINAL_STATUSES = ['success', 'failed', 'canceled'];
 const ACTIVE_STATUSES = ['pending', 'running', 'waiting'];
 const SCRIPT_NAME_REG = /^[A-Za-z0-9_-]+$/;
 
+const {
+  TASK_COMPLETED,
+  TASK_DURATION_WAITING,
+  TASK_DURATION_EXECUTION,
+  TASK_DURATION_TOTAL
+} = require('./statistics-metrics');
+
 const createContext = (fastify, options) => {
   const { models } = fastify[options.name];
   const { Op } = fastify.sequelize.Sequelize;
   const mainNamespace = options.name;
   options.taskRegistry = options.taskRegistry || {};
+
+  // v2：seriesId 按 metric+labels 缓存，避免每次完成任务都查表。
+  // runnerType/type 来自外部入参，基数可能无界，设 FIFO 上限防止缓存无限增长。
+  const SERIES_CACHE_MAX = options.statisticsSeriesCacheMax || 2000;
+  const seriesCache = new Map();
+  const getSeriesId = (metric, labels) => {
+    const key = `${metric}|${JSON.stringify(labels)}`;
+    if (seriesCache.has(key)) return seriesCache.get(key);
+    const id = fastify[`${options.name}Statistics`].ensureSeries(metric, labels).id;
+    if (seriesCache.size >= SERIES_CACHE_MAX) {
+      // Map 保持插入顺序，删最早的一项（FIFO）
+      const oldest = seriesCache.keys().next().value;
+      if (oldest !== undefined) seriesCache.delete(oldest);
+    }
+    seriesCache.set(key, id);
+    return id;
+  };
 
   const collectTaskStatistics = async task => {
     if (task.reload && typeof task.reload === 'function') {
@@ -38,26 +62,23 @@ const createContext = (fastify, options) => {
       hasTiming = totalTime > 0;
     }
 
-    const completedHour = new Date(completedAt).getHours();
-    const channel = `${task.type}:${task.runnerType || 'manual'}:${completedHour}`;
-    const status = task.status || 'unknown';
-
-    const data = { total: 1, [status]: 1 };
-    const unit = { total: 'count', [status]: 'count' };
-    if (hasTiming) {
-      Object.assign(data, { waitingTime, executionTime, totalTime });
-      Object.assign(unit, { waitingTime: 'ms', executionTime: 'ms', totalTime: 'ms' });
+    const type = task.type || 'unknown';
+    const runnerType = task.runnerType || 'manual';
+    const status = task.status;
+    const labels = { type, runnerType, status };
+    try {
+      const engine = fastify[`${options.name}Statistics`];
+      // 单次完成记 1；total 由 query.total 按 status 求和，不再单独存 total（避免 v1 非终态脏数据坑）
+      engine.record(getSeriesId(TASK_COMPLETED, labels), 1, completedAt);
+      if (hasTiming) {
+        engine.observe(getSeriesId(TASK_DURATION_WAITING, labels), waitingTime, completedAt);
+        engine.observe(getSeriesId(TASK_DURATION_EXECUTION, labels), executionTime, completedAt);
+        engine.observe(getSeriesId(TASK_DURATION_TOTAL, labels), totalTime, completedAt);
+      }
+    } catch (e) {
+      // 采集失败不影响任务主流程
+      fastify.log.error(`采集任务统计数据失败: ${e.message}`);
     }
-    fastify[`${options.name}Statistics`].services
-      .collect({
-        channel,
-        data,
-        unit,
-        time: completedAt
-      })
-      .catch(e => {
-        fastify.log.error(`采集任务统计数据失败: ${e.message}`);
-      });
   };
 
   const generateSignature = ({ secret, id, data }) => {
@@ -250,37 +271,6 @@ const createContext = (fastify, options) => {
     return declaration;
   };
 
-  const getTaskHandler = declaration => {
-    const legacyConfig = options.task[declaration.type] || (declaration.namespace === mainNamespace ? options.task[declaration.taskName] : null);
-    if (typeof legacyConfig === 'function') return legacyConfig;
-    if (legacyConfig && typeof legacyConfig === 'object' && typeof legacyConfig.handler === 'function') return legacyConfig.handler;
-    return declaration.handler;
-  };
-
-  const getTaskErrorHandler = declaration => {
-    const legacyConfig = options.task[declaration.type] || (declaration.namespace === mainNamespace ? options.task[declaration.taskName] : null);
-    if (legacyConfig && typeof legacyConfig === 'object' && typeof legacyConfig.errorHandler === 'function') return legacyConfig.errorHandler;
-    return declaration.errorHandler;
-  };
-
-  const getTaskCancelHandler = declaration => {
-    const legacyConfig = options.task[declaration.type] || (declaration.namespace === mainNamespace ? options.task[declaration.taskName] : null);
-    if (legacyConfig && typeof legacyConfig === 'object' && typeof legacyConfig.cancelHandler === 'function') return legacyConfig.cancelHandler;
-    return declaration.cancelHandler;
-  };
-
-  const getTaskNext = declaration => {
-    const legacyConfig = options.task[declaration.type] || (declaration.namespace === mainNamespace ? options.task[declaration.taskName] : null);
-    if (legacyConfig && typeof legacyConfig === 'object' && Object.prototype.hasOwnProperty.call(legacyConfig, 'next')) return legacyConfig.next;
-    return declaration.next;
-  };
-
-  const getLegacyTaskObjectConfig = declaration => {
-    if (!declaration) return null;
-    const legacyConfig = options.task[declaration.type] || (declaration.namespace === mainNamespace ? options.task[declaration.taskName] : null);
-    return legacyConfig && typeof legacyConfig === 'object' && !Array.isArray(legacyConfig) ? legacyConfig : null;
-  };
-
   const pickNonNegativeInteger = (...candidates) => {
     for (const value of candidates) {
       if (Number.isInteger(value) && value >= 0) return value;
@@ -291,11 +281,10 @@ const createContext = (fastify, options) => {
   /** 僵死回收策略：类型声明优先，否则全局，再否则内置默认。退避起点即 after，无时间封顶（靠 maxRetries） */
   const resolveRecoverRunningPolicy = task => {
     const declaration = resolveTaskDeclaration(task.type);
-    const legacy = getLegacyTaskObjectConfig(declaration);
-    const after = pickNonNegativeInteger(legacy?.recoverRunningTaskAfter, declaration?.recoverRunningTaskAfter, options.recoverRunningTaskAfter, 60 * 60 * 1000);
+    const after = pickNonNegativeInteger(declaration?.recoverRunningTaskAfter, options.recoverRunningTaskAfter, 60 * 60 * 1000);
     return {
       after,
-      maxRetries: pickNonNegativeInteger(legacy?.recoverRunningMaxRetries, declaration?.recoverRunningMaxRetries, options.recoverRunningMaxRetries, 0),
+      maxRetries: pickNonNegativeInteger(declaration?.recoverRunningMaxRetries, options.recoverRunningMaxRetries, 0),
       baseDelay: after
     };
   };
@@ -352,7 +341,7 @@ const createContext = (fastify, options) => {
   // 取消已经生效，处理器抛错只记录日志，不影响取消结果
   const handleTaskCancel = async ({ task }) => {
     const declaration = resolveTaskDeclaration(task.type);
-    const taskCancelHandler = declaration && getTaskCancelHandler(declaration);
+    const taskCancelHandler = declaration?.cancelHandler;
     const cancelHandler = typeof taskCancelHandler === 'function' ? taskCancelHandler : options.cancelHandler;
     if (typeof cancelHandler !== 'function') {
       return;
@@ -367,7 +356,7 @@ const createContext = (fastify, options) => {
   const handleTaskError = async ({ task, error }) => {
     const declaration = resolveTaskDeclaration(task.type);
     let currentError = error;
-    const taskErrorHandler = declaration && getTaskErrorHandler(declaration);
+    const taskErrorHandler = declaration?.errorHandler;
     if (typeof taskErrorHandler === 'function') {
       try {
         await taskErrorHandler({ task, error: currentError, context: task.context });
@@ -532,7 +521,7 @@ const createContext = (fastify, options) => {
   };
 
   const resolveNextDeclaration = ({ declaration, output }) => {
-    const next = getTaskNext(declaration);
+    const next = declaration?.next;
     if (!next) return null;
     let nextType;
     if (typeof next === 'string') {
@@ -590,7 +579,7 @@ const createContext = (fastify, options) => {
     if (!transitioned) {
       return false;
     }
-    const handler = getTaskHandler(declaration);
+    const handler = declaration?.handler;
     try {
       if (typeof handler === 'function') {
         await handler({ task, result: handlerResult === undefined ? output : handlerResult, context: task.context });

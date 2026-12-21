@@ -53,10 +53,19 @@ module.exports = fp(
       options.dirs = [options.dir, ...options.dirs];
     }
 
-    fastify.register(require('@kne/fastify-statistics'), {
+    const statisticsOptions = {
       dbTableNamePrefix: options.dbTableNamePrefix,
-      name: `${options.name}Statistics`
-    });
+      name: `${options.name}Statistics`,
+      // v2：WAL 目录按实例隔离，禁止多实例共用（迁移文档硬约束）
+      walDir: options.statisticsWalDir || path.join(process.cwd(), 'data', `${options.name}-statistics-wal`),
+      threadingModel: options.statisticsThreadingModel || 'main'
+    };
+    // 只透传显式配置：传 undefined 会覆盖 v2 的默认值。尤其 instanceId，
+    // 覆盖后 create-engine 退化为 'local'，导致同机多实例 WAL 目录/租约串扰。
+    if (options.statisticsInstanceId) statisticsOptions.instanceId = options.statisticsInstanceId;
+    if (options.statisticsFlushIntervalMs != null) statisticsOptions.flushIntervalMs = options.statisticsFlushIntervalMs;
+    if (options.compensationEnabled != null) statisticsOptions.compensationEnabled = options.compensationEnabled;
+    fastify.register(require('@kne/fastify-statistics'), statisticsOptions);
 
     fastify.register(require('@kne/fastify-namespace'), {
       options,

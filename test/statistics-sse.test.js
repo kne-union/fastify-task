@@ -2,7 +2,7 @@ const { expect } = require('chai');
 const sinon = require('sinon');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { createTestContext } = require('./helpers/context');
+const { createTestContext, mockStatQuery } = require('./helpers/context');
 
 describe('@kne/fastify-task - statistics sse data', function () {
   this.timeout(10000);
@@ -38,8 +38,8 @@ describe('@kne/fastify-task - statistics sse data', function () {
         query: { timezone: 'Asia/Shanghai' }
       });
 
-      expect(fastify.taskStatistics.services.sseStream.send.calledOnce).to.be.true;
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      expect(fastify.taskStatistics.sse.send.calledOnce).to.be.true;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       expect(sendArgs[1].name).to.equal('taskStatistics');
       expect(sendArgs[1].params).to.have.property('timezone');
     });
@@ -53,8 +53,8 @@ describe('@kne/fastify-task - statistics sse data', function () {
         url: '/api/task/statistics/sse'
       });
 
-      expect(fastify.taskStatistics.services.sseStream.send.calledOnce).to.be.true;
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      expect(fastify.taskStatistics.sse.send.calledOnce).to.be.true;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       expect(sendArgs[1].name).to.equal('taskStatistics');
       expect(sendArgs[1].params).to.have.property('timezone');
     });
@@ -68,7 +68,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
         url: '/api/task/statistics/sse'
       });
 
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
       expect(result).to.exist;
@@ -98,8 +98,8 @@ describe('@kne/fastify-task - statistics sse data', function () {
         url: '/api/task/statistics/sse'
       });
 
-      expect(fastify.taskStatistics.services.sseStream.send.calledOnce).to.be.true;
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      expect(fastify.taskStatistics.sse.send.calledOnce).to.be.true;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       expect(sendArgs[1].interval).to.equal(5);
     });
   });
@@ -147,11 +147,11 @@ describe('@kne/fastify-task - statistics sse data', function () {
       });
 
       // Set up mock query to return empty for SSE
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       // Call SSE endpoint and use fetchData
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
 
@@ -171,7 +171,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
       await fastify.ready();
 
       const now = new Date();
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -204,7 +204,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
       });
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
 
@@ -223,10 +223,10 @@ describe('@kne/fastify-task - statistics sse data', function () {
       fastify = await createFastify();
       await fastify.ready();
 
-      fastify.taskStatistics.services.query.rejects(new Error('SSE query error'));
+      fastify.taskStatistics.query.total.rejects(new Error('SSE query error'));
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
 
@@ -253,7 +253,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
         runnerType: 'manual',
         status: 'pending'
       });
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       await fastify.inject({
         method: 'GET',
@@ -261,7 +261,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
         query: { runnerType: 'system' }
       });
 
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
 
@@ -281,10 +281,10 @@ describe('@kne/fastify-task - statistics sse data', function () {
         status: 'pending',
         createdAt: new Date(Date.now() - 30000)
       });
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
 
@@ -304,7 +304,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
       };
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
       expect(result).to.deep.equal({});
@@ -316,7 +316,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
       fastify = await createFastify();
       await fastify.ready();
       const now = new Date();
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type:manual',
@@ -341,7 +341,7 @@ describe('@kne/fastify-task - statistics sse data', function () {
       });
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData();
 

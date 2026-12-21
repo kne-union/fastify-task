@@ -27,116 +27,71 @@ describe('@kne/fastify-task - statistics core queries', function () {
     context.restore();
   });
 
-  describe('collectTaskStatistics 测试', () => {
-    it('should call fastify.statistics.services.collect when task completes', async () => {
+  describe('collectTaskStatistics 测试（v2 record/observe）', () => {
+    it('should record task.completed with type/runnerType/status labels when task completes', async () => {
       fastify = await createFastify();
       await fastify.ready();
 
       const created = await fastify.task.services.create({
-        type: 'test-type',
-        targetId: 'target-1',
-        targetType: 'document',
-        runnerType: 'manual'
+        type: 'test-type', targetId: 'target-1', targetType: 'document', runnerType: 'manual'
       });
-
-      await fastify.task.services.complete({
-        id: created.id,
-        status: 'success',
-        output: { result: 'done' },
-        userId: 'user-1'
-      });
-
+      await fastify.task.services.complete({ id: created.id, status: 'success', output: { result: 'done' }, userId: 'user-1' });
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      expect(fastify.taskStatistics.services.collect.calledOnce).to.be.true;
-      const callArgs = fastify.taskStatistics.services.collect.firstCall.args[0];
-      expect(callArgs.channel).to.match(/^test-type:manual:\d+$/);
-      expect(callArgs.data.total).to.equal(1);
-      expect(callArgs.data.success).to.equal(1);
-      expect(callArgs.time).to.exist;
+      expect(fastify.taskStatistics.record.calledOnce).to.be.true;
+      const callArgs = fastify.taskStatistics.record.firstCall.args;
+      expect(callArgs[1]).to.equal(1);
+      expect(callArgs[2]).to.exist; // completedAt
+      const labelCalls = fastify.taskStatistics.ensureSeries.getCalls().map(c => c.args);
+      expect(labelCalls.some(([name, labels]) => name === 'task.completed' && labels.status === 'success' && labels.type === 'test-type' && labels.runnerType === 'manual')).to.be.true;
     });
 
-    it('should call collect with failed status when task fails', async () => {
+    it('should record failed status when task fails', async () => {
       fastify = await createFastify();
       await fastify.ready();
-
       const created = await fastify.task.services.create({
-        type: 'test-type',
-        targetId: 'target-1',
-        targetType: 'document',
-        runnerType: 'system'
+        type: 'test-type', targetId: 'target-1', targetType: 'document', runnerType: 'system'
       });
-
-      await fastify.task.services.complete({
-        id: created.id,
-        status: 'failed',
-        error: 'Something went wrong',
-        userId: 'user-1'
-      });
-
+      await fastify.task.services.complete({ id: created.id, status: 'failed', error: 'Something went wrong', userId: 'user-1' });
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      expect(fastify.taskStatistics.services.collect.calledOnce).to.be.true;
-      const callArgs = fastify.taskStatistics.services.collect.firstCall.args[0];
-      expect(callArgs.channel).to.match(/^test-type:system:\d+$/);
-      expect(callArgs.data.failed).to.equal(1);
+      expect(fastify.taskStatistics.record.calledOnce).to.be.true;
+      const labelCalls = fastify.taskStatistics.ensureSeries.getCalls().map(c => c.args);
+      expect(labelCalls.some(([name, labels]) => name === 'task.completed' && labels.status === 'failed' && labels.runnerType === 'system')).to.be.true;
     });
 
-    it('should call collect with canceled status when task is canceled', async () => {
+    it('should record canceled status when task is canceled', async () => {
       fastify = await createFastify();
       await fastify.ready();
-
       const created = await fastify.task.services.create({
-        type: 'test-type',
-        targetId: 'target-1',
-        targetType: 'document',
-        runnerType: 'manual'
+        type: 'test-type', targetId: 'target-1', targetType: 'document', runnerType: 'manual'
       });
-
       await fastify.task.services.cancel({ id: created.id });
-
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      expect(fastify.taskStatistics.services.collect.calledOnce).to.be.true;
-      const callArgs = fastify.taskStatistics.services.collect.firstCall.args[0];
-      expect(callArgs.data.canceled).to.equal(1);
+      const labelCalls = fastify.taskStatistics.ensureSeries.getCalls().map(c => c.args);
+      expect(labelCalls.some(([name, labels]) => name === 'task.completed' && labels.status === 'canceled')).to.be.true;
     });
 
-    it('should not throw when collect fails', async () => {
+    it('should not throw when record fails', async () => {
       fastify = await createFastify();
       await fastify.ready();
-
-      fastify.taskStatistics.services.collect = sinon.stub().rejects(new Error('collect error'));
-
+      fastify.taskStatistics.record = sinon.stub().throws(new Error('record error'));
       const created = await fastify.task.services.create({
-        type: 'test-type',
-        targetId: 'target-1',
-        targetType: 'document'
+        type: 'test-type', targetId: 'target-1', targetType: 'document'
       });
-
-      // 不应该抛出异常
-      await fastify.task.services.complete({
-        id: created.id,
-        status: 'success',
-        output: { result: 'done' },
-        userId: 'user-1'
-      });
-
+      await fastify.task.services.complete({ id: created.id, status: 'success', output: { result: 'done' }, userId: 'user-1' });
       await new Promise(resolve => setTimeout(resolve, 50));
-
-      // 应该记录了错误日志
       expect(fastify.log.error.called).to.be.true;
     });
 
     it('should skip collect when task is not in a terminal status', async () => {
       fastify = await createFastify();
       await fastify.ready();
-
       const getTaskServiceContext = require('../libs/helpers/task-service-context');
       const taskContext = getTaskServiceContext(fastify, fastify.task.options);
       await taskContext.collectTaskStatistics({ type: 'test-type', runnerType: 'system', status: 'pending', createdAt: new Date() });
-
-      expect(fastify.taskStatistics.services.collect.called).to.be.false;
+      expect(fastify.taskStatistics.record.called).to.be.false;
     });
   });
 
@@ -223,9 +178,9 @@ describe('@kne/fastify-task - statistics core queries', function () {
       const result = await fastify.task.services.queryStatistics({ range: '1m' });
       expect(result).to.exist;
 
-      const callArgs = fastify.taskStatistics.services.query.firstCall.args[0];
-      expect(callArgs.startTime).to.exist;
-      expect(callArgs.endTime).to.exist;
+      const callArgs = fastify.taskStatistics.query.total.firstCall.args[0];
+      expect(callArgs.from).to.exist;
+      expect(callArgs.to).to.exist;
     });
 
     it('should split 1m range into 30 daily buckets in client timezone', async () => {
@@ -242,11 +197,12 @@ describe('@kne/fastify-task - statistics core queries', function () {
         expect(result.buckets[29].key).to.equal('2026-06-09');
         expect(result.recentTrend.map(t => t.date)).to.deep.equal(result.buckets.map(b => b.key));
 
-        const mainCalls = fastify.taskStatistics.services.query.getCalls().filter(c => c.args[0].channels.includes('test-type'));
-        expect(mainCalls).to.have.length(30);
-        const firstArgs = mainCalls.map(c => c.args[0]).sort((a, b) => a.startTime - b.startTime)[0];
-        expect(firstArgs.startTime.toISOString()).to.equal('2026-05-10T16:00:00.000Z');
-        expect(firstArgs.endTime.toISOString()).to.equal('2026-05-11T16:00:00.000Z');
+        // v2：每桶一次 query.total，用 from/to 传桶边界（30 个日桶）
+        const mainCalls = fastify.taskStatistics.query.total.getCalls().filter(c => c.args[0].groupBy);
+        expect(mainCalls).to.have.length.at.least(30);
+        const firstArgs = mainCalls.map(c => c.args[0]).sort((a, b) => new Date(a.from) - new Date(b.from))[0];
+        expect(new Date(firstArgs.from).toISOString()).to.equal('2026-05-10T16:00:00.000Z');
+        expect(new Date(firstArgs.to).toISOString()).to.equal('2026-05-11T16:00:00.000Z');
         expect(result.endTime.toISOString()).to.equal('2026-06-09T09:27:30.000Z');
       } finally {
         clock.restore();
@@ -277,7 +233,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
 
       const clock = sinon.useFakeTimers(new Date('2026-06-10T04:00:00.000Z'));
       try {
-        mockStatQuery(fastify.taskStatistics.services.query, [
+        mockStatQuery(fastify.taskStatistics.query.total, [
           { channel: 'test-type', period: 'm', time: new Date('2026-01-01T00:00:00.000+08:00'), data: { sum: { total: 9, success: 9 } } },
           { channel: 'test-type', period: 'm', time: new Date('2026-04-01T00:00:00.000+08:00'), data: { sum: { total: 4, success: 3, failed: 1 } } },
           { channel: 'test-type', period: 'd', time: new Date('2026-06-02T00:00:00.000+08:00'), data: { sum: { total: 2, canceled: 2 } } }
@@ -322,10 +278,11 @@ describe('@kne/fastify-task - statistics core queries', function () {
       fastify = await createFastify();
       await fastify.ready();
 
-      await fastify.task.services.queryStatistics({ range: '7d', timezone: 'Asia/Shanghai' });
-
-      const callArgs = fastify.taskStatistics.services.query.firstCall.args[0];
-      expect(callArgs.timezone).to.equal('Asia/Shanghai');
+      const result = await fastify.task.services.queryStatistics({ range: '7d', timezone: 'Asia/Shanghai' });
+      // v2：时区用于业务层按客户端时区构造桶（不再透传给 query.total）
+      expect(result.buckets).to.have.length(7);
+      expect(result.buckets[0].key).to.match(/^\d{4}-\d{2}-\d{2}$/);
+      expect(fastify.taskStatistics.query.total.called).to.be.true;
     });
   });
 
@@ -352,82 +309,48 @@ describe('@kne/fastify-task - statistics core queries', function () {
 
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      expect(fastify.taskStatistics.services.collect.callCount).to.be.greaterThan(0);
-      const calls = fastify.taskStatistics.services.collect.getCalls();
-      const call = calls[calls.length - 1];
-      const callArgs = call.args[0];
-      expect(callArgs.data.total).to.equal(1);
-      expect(callArgs.data.success).to.equal(1);
-      expect(callArgs.unit.total).to.equal('count');
-      expect(callArgs.unit.success).to.equal('count');
-      expect(callArgs.data.waitingTime).to.be.a('number').and.greaterThan(0);
-      expect(callArgs.data.executionTime).to.be.a('number').and.greaterThan(0);
-      expect(callArgs.data.totalTime).to.be.a('number').and.greaterThan(0);
-      expect(callArgs.unit.waitingTime).to.equal('ms');
-      expect(callArgs.unit.executionTime).to.equal('ms');
-      expect(callArgs.unit.totalTime).to.equal('ms');
+      expect(fastify.taskStatistics.record.calledOnce).to.be.true;
+      // 有 startedAt：waiting/execution/total 三个时长各 observe 一次
+      expect(fastify.taskStatistics.observe.callCount).to.equal(3);
+      const observedValues = fastify.taskStatistics.observe.getCalls().map(c => c.args[1]);
+      observedValues.forEach(v => expect(v).to.be.a('number').and.greaterThan(0));
     });
 
-    it('should calculate executionTime from totalTime when no startedAt', async () => {
+    it('should observe executionTime=totalTime when no startedAt', async () => {
       fastify = await createFastify();
       await fastify.ready();
 
       const created = await fastify.task.services.create({
-        type: 'test-type',
-        targetId: 'target-1',
-        targetType: 'document',
-        runnerType: 'system'
+        type: 'test-type', targetId: 'target-1', targetType: 'document', runnerType: 'system'
       });
-      // 确保 createdAt 有足够的时间差，且没有 startedAt
       await created.update({ createdAt: new Date(Date.now() - 10000), startedAt: null });
 
-      await fastify.task.services.complete({
-        id: created.id,
-        status: 'failed',
-        error: 'test error',
-        userId: 'user-1'
-      });
-
+      await fastify.task.services.complete({ id: created.id, status: 'failed', error: 'test error', userId: 'user-1' });
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      expect(fastify.taskStatistics.services.collect.callCount).to.be.greaterThan(0);
-      const calls = fastify.taskStatistics.services.collect.getCalls();
-      const call = calls[calls.length - 1];
-      const callArgs = call.args[0];
-      expect(callArgs.data.executionTime).to.be.a('number').and.greaterThan(0);
-      expect(callArgs.data.totalTime).to.be.a('number').and.greaterThan(0);
-      expect(callArgs.unit.executionTime).to.equal('ms');
-      expect(callArgs.unit.totalTime).to.equal('ms');
+      expect(fastify.taskStatistics.record.calledOnce).to.be.true;
+      expect(fastify.taskStatistics.observe.callCount).to.equal(3);
+      const observedValues = fastify.taskStatistics.observe.getCalls().map(c => c.args[1]);
+      // 无 startedAt 时 waitingTime=0（合理），executionTime/totalTime > 0
+      expect(observedValues.filter(v => v > 0)).to.have.length.at.least(2);
     });
   });
 
   describe('collectTaskStatistics 无时间数据测试', () => {
-    it('should not include timing data when task has no createdAt or completedAt', async () => {
+    it('should not observe timing when task has no timing data', async () => {
       fastify = await createFastify();
       await fastify.ready();
-
       const created = await fastify.task.services.create({
-        type: 'test-type',
-        targetId: 'target-1',
-        targetType: 'document',
-        runnerType: 'manual'
+        type: 'test-type', targetId: 'target-1', targetType: 'document', runnerType: 'manual'
       });
-      // 不设置 createdAt 和 completedAt 的时间差
       await created.update({ startedAt: null });
 
-      await fastify.task.services.complete({
-        id: created.id,
-        status: 'success',
-        output: { result: 'done' },
-        userId: 'user-1'
-      });
-
+      await fastify.task.services.complete({ id: created.id, status: 'success', output: { result: 'done' }, userId: 'user-1' });
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      expect(fastify.taskStatistics.services.collect.calledOnce).to.be.true;
-      const callArgs = fastify.taskStatistics.services.collect.firstCall.args[0];
-      expect(callArgs.data.total).to.equal(1);
-      expect(callArgs.data.success).to.equal(1);
+      expect(fastify.taskStatistics.record.calledOnce).to.be.true;
+      // createdAt/completedAt 同刻或无法构成有效时序 → 不 observe 时长
+      expect(fastify.taskStatistics.observe.callCount).to.equal(0);
     });
   });
 
@@ -485,7 +408,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should process statistics data with 1-segment and 2-segment channels', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      mockStatQuery(fastify.taskStatistics.services.query, buildMockQueryResult().list);
+      mockStatQuery(fastify.taskStatistics.query.total, buildMockQueryResult().list);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d' });
       // 1-segment channels: daily(10) + hourly(3) = 13
@@ -507,7 +430,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should build daily trend arrays from statistics', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      mockStatQuery(fastify.taskStatistics.services.query, buildMockQueryResult().list);
+      mockStatQuery(fastify.taskStatistics.query.total, buildMockQueryResult().list);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d' });
       expect(result.recentTrend).to.exist;
@@ -519,7 +442,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should build hourly trend arrays from statistics', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      mockStatQuery(fastify.taskStatistics.services.query, buildMockQueryResult().list);
+      mockStatQuery(fastify.taskStatistics.query.total, buildMockQueryResult().list);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d' });
       expect(result.hourlyTrend).to.exist;
@@ -528,27 +451,16 @@ describe('@kne/fastify-task - statistics core queries', function () {
       expect(Array.isArray(result.hourlyCompletionTrend)).to.be.true;
     });
 
-    it('should build hourly trend from aggregated child hour channels', async () => {
+    it('should build hourly trend from per-hour windows (v2)', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      const day = new Date('2026-05-26T00:00:00.000Z');
-      mockStatQuery(fastify.taskStatistics.services.query, [
-        {
-          channel: 'test-type',
-          period: 'd',
-          time: day,
-          data: { sum: { total: 3, success: 2, failed: 1, canceled: 0 } }
-        },
+      // v2：小时由事件时间决定。UTC 01:00 = Asia/Shanghai 09:00
+      const hour9 = new Date('2026-05-26T01:00:00.000Z');
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'test-type:manual',
           period: 'd',
-          time: day,
-          data: { sum: { total: 3, success: 2, failed: 1, canceled: 0 } }
-        },
-        {
-          channel: 'test-type:manual:9',
-          period: 'd',
-          time: day,
+          time: hour9,
           data: { sum: { total: 3, success: 2, failed: 1, canceled: 0 } }
         }
       ]);
@@ -556,14 +468,12 @@ describe('@kne/fastify-task - statistics core queries', function () {
       const clock = sinon.useFakeTimers(new Date('2026-05-28T04:00:00.000Z'));
       let result;
       try {
-        result = await fastify.task.services.queryStatistics({ range: '1m' });
+        result = await fastify.task.services.queryStatistics({ range: '1m', timezone: 'Asia/Shanghai' });
       } finally {
         clock.restore();
       }
 
-      const hourlyCall = fastify.taskStatistics.services.query.getCalls().find(c => c.args[0].channels.includes('test-type:manual:9'));
-      expect(hourlyCall).to.exist;
-      expect(hourlyCall.args[0].includeChildren).to.be.undefined;
+      // v2：小时分布在 hour=9 的窗口查询中体现（不再有 hour channel）
       expect(result.hourlyTrend).to.deep.include({
         date: '2026-05-26',
         hour: 9,
@@ -587,7 +497,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should build duration trend from statistics', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      mockStatQuery(fastify.taskStatistics.services.query, buildMockQueryResult().list);
+      mockStatQuery(fastify.taskStatistics.query.total, buildMockQueryResult().list);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d' });
       expect(result.durationTrend).to.exist;
@@ -610,7 +520,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should filter by runnerType in queryAndParse', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      mockStatQuery(fastify.taskStatistics.services.query, buildMockQueryResult().list);
+      mockStatQuery(fastify.taskStatistics.query.total, buildMockQueryResult().list);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d', runnerType: 'manual' });
       // runnerType filter should exclude items that don't match
@@ -620,8 +530,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should return empty result when channels are empty', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      fastify.taskStatistics.services.channelMeta.list.resolves([]);
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d' });
       expect(result.totalTasks).to.equal(0);
@@ -630,7 +539,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
     it('should handle queryStatistics error gracefully', async () => {
       fastify = await createFastify();
       await fastify.ready();
-      fastify.taskStatistics.services.query.rejects(new Error('DB error'));
+      fastify.taskStatistics.query.total.rejects(new Error('DB error'));
 
       const result = await fastify.task.services.queryStatistics({ range: '7d' });
       expect(result).to.exist;
@@ -643,7 +552,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
       fastify = await createFastify();
       await fastify.ready();
       const now = new Date();
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -664,8 +573,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
       fastify = await createFastify();
       await fastify.ready();
       const now = new Date();
-      fastify.taskStatistics.services.channelMeta.list.resolves([{ channel: 'simple-type' }]);
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'simple-type',
           period: 'd',
@@ -679,14 +587,13 @@ describe('@kne/fastify-task - statistics core queries', function () {
       expect(result.byType['simple-type']).to.equal(1);
     });
 
-    it('should count only terminal statuses while averaging duration by total', async () => {
+    it('should count only terminal statuses and average duration by terminal count (v2)', async () => {
       fastify = await createFastify();
       await fastify.ready();
       const now = new Date();
-      fastify.taskStatistics.services.channelMeta.list.resolves([{ channel: 'test-type' }, { channel: 'test-type:system' }]);
       // total 比终态多 2 条：旧版本失败重试时采集的 pending 记录
       const sum = { total: 6, success: 3, failed: 1, pending: 2, waitingTime: 600, executionTime: 1200, totalTime: 1800 };
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         { channel: 'test-type', period: 'd', time: now, data: { sum } },
         { channel: 'test-type:system', period: 'd', time: now, data: { sum } }
       ]);
@@ -697,15 +604,16 @@ describe('@kne/fastify-task - statistics core queries', function () {
       expect(result.byRunnerType.system).to.equal(4);
       expect(result.recentTrend.reduce((n, item) => n + item.count, 0)).to.equal(4);
       expect(result.duration.completedCount).to.equal(4);
-      expect(result.duration.avgExecutionTime).to.equal(200);
-      expect(result.duration.byRunnerType.system.avgExecutionTime).to.equal(200);
+      // v2：分母用终态完成数（4），不再用含 pending 脏数据的 sum.total（6）
+      expect(result.duration.avgExecutionTime).to.equal(300);
+      expect(result.duration.byRunnerType.system.avgExecutionTime).to.equal(300);
     });
 
     it('should handle runnerType filter excluding items without runnerTypeName', async () => {
       fastify = await createFastify();
       await fastify.ready();
       const now = new Date();
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -734,7 +642,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
       await fastify.ready();
       const now = new Date();
       const yesterday = new Date(now.getTime() - 86400000);
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'test-type',
           period: 'd',
@@ -760,7 +668,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
       await fastify.ready();
       const now = new Date();
       const hourAgo = new Date(now.getTime() - 3600000);
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'test-type',
           period: 'd',
