@@ -304,7 +304,13 @@ describe('@kne/fastify-task - list filters and service branches', function () {
 
   describe('complete 异常路径测试', () => {
     it('should fail task when task handler throws error', async () => {
-      fastify = await createFastify();
+      fastify = await createFastify({
+        task: {
+          'test-type': async () => {
+            throw new Error('Handler error');
+          }
+        }
+      });
       await fastify.ready();
 
       const created = await fastify.task.services.create({
@@ -313,11 +319,6 @@ describe('@kne/fastify-task - list filters and service branches', function () {
         targetType: 'document',
         runnerType: 'manual'
       });
-
-      // 让 task handler 抛出异常
-      fastify.task.options.task['test-type'] = async () => {
-        throw new Error('Handler error');
-      };
 
       try {
         await fastify.task.services.complete({
@@ -338,14 +339,16 @@ describe('@kne/fastify-task - list filters and service branches', function () {
 
   describe('complete 成功路径中 task handler 接收 result 测试', () => {
     it('should pass output as result to task handler on success', async () => {
-      fastify = await createFastify();
-      await fastify.ready();
-
       let handlerResult = null;
-      fastify.task.options.task['test-type'] = async ({ task, result }) => {
-        handlerResult = result;
-        return result;
-      };
+      fastify = await createFastify({
+        task: {
+          'test-type': async ({ task, result }) => {
+            handlerResult = result;
+            return result;
+          }
+        }
+      });
+      await fastify.ready();
 
       const created = await fastify.task.services.create({
         type: 'test-type',

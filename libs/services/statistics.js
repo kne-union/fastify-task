@@ -3,507 +3,96 @@ const dayjs = require('dayjs');
 const utc = require('dayjs/plugin/utc');
 const timezone = require('dayjs/plugin/timezone');
 
+const { buildHourWindowSpecs, createCompletenessCollector, completenessSummary } = require('../helpers/statistics-v2-adapter');
+const { TASK_STATUS_COUNT, TASK_WAITING, TASK_RUNNING, TASK_PENDING, registerTaskMetrics } = require('../helpers/statistics-metrics');
+const { buildRangeBuckets, parseStatList, queryWindowsAndHourly, buildDailyTrendArrays, buildHourlyTrendArrays, buildDurationResult } = require('../helpers/statistics-parser');
+
 dayjs.extend(utc);
 dayjs.extend(timezone);
 
-// granularity × count 决定趋势桶：period-stat 的 d/w 只保留当年，m 永久保留，所以 1y 必须按月分桶
-const RANGE_MAP = {
-  '7d': { granularity: 'day', count: 7, label: '近7天' },
-  '1m': { granularity: 'day', count: 30, label: '近1个月' },
-  '3m': { granularity: 'week', count: 13, label: '近3个月' },
-  '1y': { granularity: 'month', count: 12, label: '近1年' }
-};
-
-const BUCKET_KEY_FORMAT = { day: 'YYYY-MM-DD', week: 'YYYY-MM-DD', month: 'YYYY-MM' };
-const BUCKET_QUERY_CONCURRENCY = 6;
-
-const RUNNER_TYPES = ['system', 'manual'];
-const STAT_ATTRS = ['total', 'success', 'failed', 'canceled', 'waitingTime', 'executionTime', 'totalTime'];
-const COMPLETED_STATUSES = ['success', 'failed', 'canceled'];
-
-// 周以周一为起点，与 fastify-statistics 的 w 周期对齐
-const startOfBucket = (d, granularity) => {
-  if (granularity === 'month') return d.startOf('month');
-  if (granularity === 'week') return d.subtract((d.day() + 6) % 7, 'day').startOf('day');
-  return d.startOf('day');
-};
-
-// 查询用客户端时间：桶边界按客户端时区计算，最后一个桶截止到当前时间
-const buildRangeBuckets = (range = '7d', tz) => {
-  const config = RANGE_MAP[range];
-  if (!config) {
-    throw new Error(`不支持的时间范围: ${range}, 支持: ${Object.keys(RANGE_MAP).join(',')}`);
-  }
-  const { granularity, count, label } = config;
-  const now = tz ? dayjs().tz(tz) : dayjs();
-  const first = startOfBucket(now, granularity).subtract(count - 1, granularity);
-  const buckets = Array.from({ length: count }, (_, i) => {
-    const start = first.add(i, granularity);
-    const end = i === count - 1 ? now : start.add(1, granularity);
-    return { key: start.format(BUCKET_KEY_FORMAT[granularity]), start: start.toDate(), end: end.toDate() };
-  });
-  return { range, label, granularity, buckets, startTime: buckets[0].start, endTime: now.toDate() };
-};
-
-const mapWithConcurrency = async (items, limit, fn) => {
-  const results = new Array(items.length);
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < items.length) {
-      const index = cursor++;
-      results[index] = await fn(items[index], index);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return results;
-};
-
-// 查询用客户端时间：formatDate 使用客户端时区格式化日期
-const formatDate = (date, tz) => {
-  const d = tz ? dayjs(date).tz(tz) : dayjs(date);
-  return d.format('YYYY-MM-DD');
-};
-
-// 查询用客户端时间：提取客户端时区下的小时
-const getHour = (date, tz) => {
-  const d = tz ? dayjs(date).tz(tz) : dayjs(date);
-  return d.hour();
-};
-
-const getZonedChannelHour = (periodTime, serverHour, tz) => {
-  if (!tz) return { date: formatDate(periodTime), hour: serverHour };
-  const localPeriodTime = dayjs(periodTime).hour(serverHour).minute(0).second(0).millisecond(0);
-  const zonedTime = localPeriodTime.tz(tz);
-  return { date: zonedTime.format('YYYY-MM-DD'), hour: zonedTime.hour() };
-};
-
-const safeNum = v => {
-  const n = Number(v);
-  return typeof n === 'number' && !isNaN(n) ? n : 0;
-};
-
-const getSumData = item => (item.data || {}).sum || item.data || {};
-
-const computeAvg = (sum, count) => (count > 0 ? Math.round(sum / count) : 0);
-
-// 将原始时长累加器 {count, sum*} 转为输出格式 {count, avg*}
-const toAvgDuration = ({ count, sumWaiting, sumExecution, sumTotal }) => ({
-  count,
-  avgWaitingTime: computeAvg(sumWaiting, count),
-  avgExecutionTime: computeAvg(sumExecution, count),
-  avgTotalTime: computeAvg(sumTotal, count)
-});
-
-const parseChannel = channel => {
-  const parts = channel.split(':');
-  const hour = Number(parts[2]);
-  return {
-    type: parts[0],
-    runnerType: parts.length >= 2 ? parts[1] : null,
-    completedHour: parts.length >= 3 && Number.isInteger(hour) && hour >= 0 && hour < 24 ? hour : null
-  };
-};
-
-const buildChannels = async (statisticsServices, type, runnerType) => {
-  const metaResult = await statisticsServices.channelMeta.list();
-  const list = Array.isArray(metaResult) ? metaResult : metaResult.list || [];
-  const rootChannels = list.map(meta => meta.channel).filter(Boolean);
-  const types = type ? rootChannels.filter(ch => ch === type) : rootChannels;
-  const rts = runnerType ? [runnerType] : RUNNER_TYPES;
-  const channels = [];
-  for (const t of types) {
-    channels.push(t);
-    for (const rt of rts) channels.push(`${t}:${rt}`);
-  }
-  return channels;
-};
-
-const buildHourlyChannels = (channels, runnerType) => {
-  const types = [...new Set(channels.map(ch => ch.split(':')[0]).filter(Boolean))];
-  const runnerTypes = runnerType ? [runnerType] : RUNNER_TYPES;
-  const hourlyChannels = [];
-  for (const type of types) {
-    for (const rt of runnerTypes) {
-      for (let hour = 0; hour < 24; hour += 1) {
-        hourlyChannels.push(`${type}:${rt}:${hour}`);
-      }
-    }
-  }
-  return hourlyChannels;
-};
-
-// 确保时长累加器存在于 map 中
-const ensureDurationAcc = (map, key) => {
-  if (!map[key]) map[key] = { count: 0, sumWaiting: 0, sumExecution: 0, sumTotal: 0 };
-  return map[key];
-};
-
-// 累加时长到累加器
-const accumDuration = (acc, count, sum) => {
-  acc.count += count;
-  acc.sumWaiting += safeNum(sum.waitingTime);
-  acc.sumExecution += safeNum(sum.executionTime);
-  acc.sumTotal += safeNum(sum.totalTime);
-};
-
-// 创建空的 dailyMap 条目
-const createDailyMapEntry = () => ({ total: 0, byStatus: { success: 0, failed: 0, canceled: 0 }, byType: {} });
-
-// 创建空的 dailyDurationMap 条目
-const createDailyDurationEntry = () => ({
-  completedCount: 0,
-  successCount: 0,
-  failedCount: 0,
-  canceledCount: 0,
-  sumWaiting: 0,
-  sumExecution: 0,
-  sumTotal: 0,
-  countWithTiming: 0,
-  byType: {},
-  byRunnerType: {},
-  byTypeByRunnerType: {}
-});
-
-const createHourlyAccumulator = () => ({
-  hourlyMap: {},
-  hourlyStatusMap: {},
-  hourlyTypeMap: {},
-  hourlyDetailMap: {}
-});
-
-const mergeHourlyItem = (result, { date, hour, typeName, runnerTypeName, count, sum, includeSummary = true }) => {
-  if (includeSummary) {
-    if (!result.hourlyMap[date]) result.hourlyMap[date] = {};
-    result.hourlyMap[date][hour] = (result.hourlyMap[date][hour] || 0) + count;
-
-    if (!result.hourlyStatusMap[date]) result.hourlyStatusMap[date] = {};
-    if (!result.hourlyStatusMap[date][hour]) result.hourlyStatusMap[date][hour] = {};
-    for (const status of ['success', 'failed', 'canceled']) {
-      const sc = safeNum(sum[status]);
-      if (sc > 0) result.hourlyStatusMap[date][hour][status] = (result.hourlyStatusMap[date][hour][status] || 0) + sc;
-    }
-
-    if (!result.hourlyTypeMap[date]) result.hourlyTypeMap[date] = {};
-    if (!result.hourlyTypeMap[date][hour]) result.hourlyTypeMap[date][hour] = {};
-    if (count > 0) result.hourlyTypeMap[date][hour][typeName] = (result.hourlyTypeMap[date][hour][typeName] || 0) + count;
-  }
-
-  if (runnerTypeName) {
-    if (!result.hourlyDetailMap[date]) result.hourlyDetailMap[date] = {};
-    if (!result.hourlyDetailMap[date][hour]) result.hourlyDetailMap[date][hour] = {};
-    if (!result.hourlyDetailMap[date][hour][typeName]) result.hourlyDetailMap[date][hour][typeName] = {};
-    if (!result.hourlyDetailMap[date][hour][typeName][runnerTypeName]) {
-      result.hourlyDetailMap[date][hour][typeName][runnerTypeName] = { total: 0, success: 0, failed: 0, canceled: 0 };
-    }
-    const detail = result.hourlyDetailMap[date][hour][typeName][runnerTypeName];
-    detail.total += count;
-    detail.success += safeNum(sum.success);
-    detail.failed += safeNum(sum.failed);
-    detail.canceled += safeNum(sum.canceled);
-  }
-};
-
-// 解析 statistics 结果；resolveDate 决定条目归入哪个日期/桶，默认按客户端时区取条目日期
-// 写入数据全使用服务器时间（DB 中存储的是服务器时间），查询用客户端时间转换展示
-const parseStatList = (list, { timezone: tz, runnerType: runnerTypeFilter, resolveDate }) => {
-  const result = {
-    totalTasks: 0,
-    byStatus: { success: 0, failed: 0, canceled: 0 },
-    byType: {},
-    byRunnerType: {},
-    dailyMap: {},
-    hourlyMap: {},
-    hourlyStatusMap: {},
-    hourlyTypeMap: {},
-    hourlyDetailMap: {},
-    duration: {
-      completedCount: 0,
-      successCount: 0,
-      failedCount: 0,
-      canceledCount: 0,
-      sumWaiting: 0,
-      sumExecution: 0,
-      sumTotal: 0,
-      countWithTiming: 0,
-      byType: {},
-      byRunnerType: {},
-      byTypeByRunnerType: {}
-    },
-    durationTrend: []
-  };
-  const dailyDurationMap = {};
-
-  for (const item of list || []) {
-    const { type: typeName, runnerType: runnerTypeName } = parseChannel(item.channel);
-    if (runnerTypeFilter && runnerTypeName !== runnerTypeFilter) continue;
-
-    const sum = getSumData(item);
-    // 任务数只认终态：旧版本在失败重试（任务回到 pending）时也会采集一条，total 里混有这类非终态记录
-    const count = COMPLETED_STATUSES.reduce((n, status) => n + safeNum(sum[status]), 0);
-    // 耗时累计值包含上述记录，均值分母须用同口径的 total
-    const timingCount = safeNum(sum.total);
-    const isHourly = item.period === 'h';
-    // 查询用客户端时间：日期和小时使用客户端时区转换
-    const date = resolveDate ? resolveDate(item) : formatDate(item.time, tz);
-    const hour = isHourly ? getHour(item.time, tz) : null;
-
-    // ─── 1-segment channel: 全局 + 按日 + 时长 聚合 ───
-    // 按 runnerType 筛选时只查询了 2 段 channel，汇总改由匹配的 2 段 channel 提供
-    if (runnerTypeFilter || !runnerTypeName) {
-      // 全局汇总
-      result.totalTasks += count;
-      result.byStatus.success += safeNum(sum.success);
-      result.byStatus.failed += safeNum(sum.failed);
-      result.byStatus.canceled += safeNum(sum.canceled);
-      result.byType[typeName] = (result.byType[typeName] || 0) + count;
-
-      // 全局时长
-      result.duration.completedCount += count;
-      result.duration.successCount += safeNum(sum.success);
-      result.duration.failedCount += safeNum(sum.failed);
-      result.duration.canceledCount += safeNum(sum.canceled);
-      result.duration.sumWaiting += safeNum(sum.waitingTime);
-      result.duration.sumExecution += safeNum(sum.executionTime);
-      result.duration.sumTotal += safeNum(sum.totalTime);
-      result.duration.countWithTiming += timingCount;
-      if (timingCount > 0) accumDuration(ensureDurationAcc(result.duration.byType, typeName), timingCount, sum);
-
-      // 按日汇总
-      if (!result.dailyMap[date]) result.dailyMap[date] = createDailyMapEntry();
-      const dm = result.dailyMap[date];
-      dm.total += count;
-      dm.byStatus.success += safeNum(sum.success);
-      dm.byStatus.failed += safeNum(sum.failed);
-      dm.byStatus.canceled += safeNum(sum.canceled);
-      dm.byType[typeName] = (dm.byType[typeName] || 0) + count;
-
-      // 按日时长
-      if (!dailyDurationMap[date]) dailyDurationMap[date] = createDailyDurationEntry();
-      const dd = dailyDurationMap[date];
-      dd.completedCount += count;
-      dd.successCount += safeNum(sum.success);
-      dd.failedCount += safeNum(sum.failed);
-      dd.canceledCount += safeNum(sum.canceled);
-      dd.sumWaiting += safeNum(sum.waitingTime);
-      dd.sumExecution += safeNum(sum.executionTime);
-      dd.sumTotal += safeNum(sum.totalTime);
-      dd.countWithTiming += timingCount;
-      if (timingCount > 0) accumDuration(ensureDurationAcc(dd.byType, typeName), timingCount, sum);
-
-      // 小时级趋势（仅 period='h'）
-      if (isHourly) {
-        mergeHourlyItem(result, { date, hour, typeName, runnerTypeName: null, count, sum });
-      }
-    }
-
-    // ─── 2-segment channel: byRunnerType 聚合 ───
-    if (runnerTypeName) {
-      result.byRunnerType[runnerTypeName] = (result.byRunnerType[runnerTypeName] || 0) + count;
-
-      if (timingCount > 0) {
-        accumDuration(ensureDurationAcc(result.duration.byRunnerType, runnerTypeName), timingCount, sum);
-
-        if (!result.duration.byTypeByRunnerType[runnerTypeName]) result.duration.byTypeByRunnerType[runnerTypeName] = {};
-        accumDuration(ensureDurationAcc(result.duration.byTypeByRunnerType[runnerTypeName], typeName), timingCount, sum);
-
-        // 按日 byRunnerType 时长（同一时间点的 1 段 / 2 段 channel 顺序不固定，不能依赖前者先建条目）
-        if (!dailyDurationMap[date]) dailyDurationMap[date] = createDailyDurationEntry();
-        {
-          accumDuration(ensureDurationAcc(dailyDurationMap[date].byRunnerType, runnerTypeName), timingCount, sum);
-          if (!dailyDurationMap[date].byTypeByRunnerType[runnerTypeName]) {
-            dailyDurationMap[date].byTypeByRunnerType[runnerTypeName] = {};
-          }
-          accumDuration(ensureDurationAcc(dailyDurationMap[date].byTypeByRunnerType[runnerTypeName], typeName), timingCount, sum);
-        }
-      }
-
-      // hourlyDetailMap（仅 period='h'）
-      if (isHourly) {
-        mergeHourlyItem(result, { date, hour, typeName, runnerTypeName, count, sum, includeSummary: false });
-      }
-    }
-  }
-
-  // 构建按日时长趋势
-  result.durationTrend = Object.entries(dailyDurationMap)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([date, dd]) => ({
-      date,
-      completedCount: dd.completedCount,
-      successCount: dd.successCount,
-      failedCount: dd.failedCount,
-      canceledCount: dd.canceledCount,
-      avgWaitingTime: computeAvg(dd.sumWaiting, dd.countWithTiming),
-      avgExecutionTime: computeAvg(dd.sumExecution, dd.countWithTiming),
-      avgTotalTime: computeAvg(dd.sumTotal, dd.countWithTiming),
-      byType: Object.fromEntries(Object.entries(dd.byType).map(([n, td]) => [n, toAvgDuration(td)])),
-      byRunnerType: Object.fromEntries(Object.entries(dd.byRunnerType).map(([n, rt]) => [n, toAvgDuration(rt)])),
-      byTypeByRunnerType: Object.fromEntries(Object.entries(dd.byTypeByRunnerType).map(([rtName, types]) => [rtName, Object.fromEntries(Object.entries(types).map(([typeName, td]) => [typeName, toAvgDuration(td)]))]))
-    }));
-
-  return result;
-};
-
-const queryAndParse = async (statisticsServices, { channels, startTime, endTime, timezone: tz, runnerType }) => {
-  if (channels.length === 0) return null;
-  const statResult = await statisticsServices.query({
-    channels,
-    startTime,
-    endTime,
-    attributeNames: STAT_ATTRS,
-    aggregates: ['sum'],
-    timezone: tz || undefined
-  });
-  return parseStatList(statResult.list, { timezone: tz, runnerType });
-};
-
-// fastify-statistics 会把区间拆成能对齐的最大周期（y/q/m/w/d/h），单次查询无法按日/周/月拆分，
-// 因此逐桶查询，并把条目归到所属桶的 key 上
-const queryBucketedAndParse = async (statisticsServices, { channels, buckets, timezone: tz, runnerType }) => {
-  if (channels.length === 0) return null;
-  const lists = await mapWithConcurrency(buckets, BUCKET_QUERY_CONCURRENCY, async bucket => {
-    const statResult = await statisticsServices.query({
-      channels,
-      startTime: bucket.start,
-      endTime: bucket.end,
-      attributeNames: STAT_ATTRS,
-      aggregates: ['sum'],
-      timezone: tz || undefined
-    });
-    return (statResult.list || []).map(item => ({ ...item, bucketKey: bucket.key }));
-  });
-  return parseStatList(lists.flat(), { timezone: tz, runnerType, resolveDate: item => item.bucketKey });
-};
-
-const queryHourlyChildChannels = async (statisticsServices, { channels, startTime, endTime, timezone: tz, runnerType: runnerTypeFilter }) => {
-  const hourlyChannels = buildHourlyChannels(channels, runnerTypeFilter);
-  if (hourlyChannels.length === 0) return null;
-
-  const statResult = await statisticsServices.query({
-    channels: hourlyChannels,
-    startTime,
-    endTime,
-    attributeNames: STAT_ATTRS,
-    aggregates: ['sum'],
-    timezone: tz || undefined
-  });
-
-  const result = createHourlyAccumulator();
-  for (const item of statResult.list || []) {
-    const { type: typeName, runnerType: runnerTypeName, completedHour } = parseChannel(item.channel);
-    if (completedHour == null) continue;
-    if (runnerTypeFilter && runnerTypeName !== runnerTypeFilter) continue;
-
-    const sum = getSumData(item);
-    const count = safeNum(sum.total);
-    const { date, hour } = getZonedChannelHour(item.time, completedHour, tz);
-    mergeHourlyItem(result, {
-      date,
-      hour,
-      typeName,
-      runnerTypeName,
-      count,
-      sum
-    });
-  }
-
-  return result;
-};
-
-// 构建 todayDuration 结果
-const buildDurationResult = d => ({
-  completedCount: d.completedCount,
-  successCount: d.successCount,
-  failedCount: d.failedCount,
-  canceledCount: d.canceledCount,
-  avgWaitingTime: computeAvg(d.sumWaiting, d.countWithTiming),
-  avgExecutionTime: computeAvg(d.sumExecution, d.countWithTiming),
-  avgTotalTime: computeAvg(d.sumTotal, d.countWithTiming),
-  byType: Object.fromEntries(Object.entries(d.byType).map(([n, td]) => [n, toAvgDuration(td)])),
-  byRunnerType: Object.fromEntries(Object.entries(d.byRunnerType).map(([n, rt]) => [n, toAvgDuration(rt)])),
-  byTypeByRunnerType: Object.fromEntries(Object.entries(d.byTypeByRunnerType).map(([rtName, types]) => [rtName, Object.fromEntries(Object.entries(types).map(([typeName, td]) => [typeName, toAvgDuration(td)]))]))
-});
-
-// 构建小时趋势数组（完整格式，供 history 接口使用）
-const buildHourlyTrendArrays = parsed => {
-  const hourlyTrend = [];
-  const hourlyTrendByStatus = [];
-  const hourlyTrendByType = [];
-  const hourlyCompletionTrend = [];
-
-  const dates = Object.keys(parsed.hourlyMap).sort();
-  for (const date of dates) {
-    const hoursMap = parsed.hourlyMap[date] || {};
-    const statusMap = parsed.hourlyStatusMap[date] || {};
-    const typeMap = parsed.hourlyTypeMap[date] || {};
-    const detailMap = parsed.hourlyDetailMap[date] || {};
-
-    const allHours = [...new Set([...Object.keys(hoursMap).map(Number), ...Object.keys(statusMap).map(Number), ...Object.keys(typeMap).map(Number), ...Object.keys(detailMap).map(Number)])].sort((a, b) => a - b);
-
-    for (const hour of allHours) {
-      const statuses = statusMap[hour] || {};
-      hourlyTrend.push({
-        date,
-        hour,
-        total: hoursMap[hour] || 0,
-        success: statuses.success || 0,
-        failed: statuses.failed || 0,
-        canceled: statuses.canceled || 0
-      });
-      for (const [status, count] of Object.entries(statuses)) {
-        if (count > 0) hourlyTrendByStatus.push({ date, hour, status, count });
-      }
-      const types = typeMap[hour] || {};
-      for (const [typeName, count] of Object.entries(types)) {
-        if (count > 0) hourlyTrendByType.push({ date, hour, type: typeName, count });
-      }
-    }
-
-    for (const hour of Object.keys(detailMap)
-      .map(Number)
-      .sort((a, b) => a - b)) {
-      const types = detailMap[hour] || {};
-      for (const [typeName, runnerTypes] of Object.entries(types)) {
-        for (const [runnerTypeName, detail] of Object.entries(runnerTypes)) {
-          if (detail.total > 0) {
-            hourlyCompletionTrend.push({
-              date,
-              hour,
-              type: typeName,
-              runnerType: runnerTypeName,
-              totalCompleted: detail.total,
-              successCount: detail.success,
-              failedCount: detail.failed,
-              canceledCount: detail.canceled
-            });
-          }
-        }
-      }
-    }
-  }
-
-  return { hourlyTrend, hourlyTrendByStatus, hourlyTrendByType, hourlyCompletionTrend };
-};
-
-// 构建历史趋势数组：按桶 key 输出，无数据的桶补 0，保证时间轴连续
-const buildDailyTrendArrays = (parsed, bucketKeys) => {
-  const keys = bucketKeys || Object.keys(parsed.dailyMap).sort();
-  const recentTrend = [];
-  const recentTrendByStatus = [];
-  const recentTrendByType = [];
-  keys.forEach(date => {
-    const d = parsed.dailyMap[date] || createDailyMapEntry();
-    recentTrend.push({ date, count: d.total });
-    COMPLETED_STATUSES.forEach(status => recentTrendByStatus.push({ date, status, count: d.byStatus[status] || 0 }));
-    Object.entries(d.byType).forEach(([type, count]) => recentTrendByType.push({ date, type, count }));
-  });
-  return { recentTrend, recentTrendByStatus, recentTrendByType };
-};
-
 module.exports = fp(async (fastify, options) => {
-  const statisticsServices = fastify[`${options.name}Statistics`].services;
+  const engine = fastify[`${options.name}Statistics`];
   const { task: TaskModel } = fastify[options.name].models;
   const { Op, fn, col } = fastify.sequelize.Sequelize;
+
+  // ─── 当前状态 Gauge provider ───
+  // 一次回源从 TaskModel 当前 status 聚合全部维度（type/runnerType/status），
+  // 供 query.current 统一入口使用；buildSseData 的复合字段另查同一来源，口径一致。
+  // 严禁从 task.completed 累计倒推当前状态（经验卡《待人工处理对不上》）。
+  // 4 个 gauge 的 provider 在同一 staleness 刷新窗口内会并发回源；这里合并
+  // TTL(500ms) 内的重复调用为一次 DB 查询，避免 4 次相同的 group-by。
+  // TTL 远小于 staleness(5s)，不会让当前状态滞后到影响实时性。
+  const PROVIDER_STATE_TTL = 500;
+  let stateInflight = null;
+  let stateCache = null;
+  const fetchCurrentState = async () => {
+    const now = Date.now();
+    if (stateInflight) return stateInflight;
+    if (stateCache && now - stateCache.at < PROVIDER_STATE_TTL) return stateCache.value;
+    stateInflight = (async () => {
+      const rows = await TaskModel.findAll({
+        attributes: ['type', 'runnerType', 'status', [fn('COUNT', col('id')), 'count']],
+        group: ['type', 'runnerType', 'status'],
+        raw: true
+      });
+      const value = { rows: rows || [], snapshotAt: Date.now() };
+      stateCache = { at: Date.now(), value };
+      return value;
+    })();
+    try {
+      return await stateInflight;
+    } finally {
+      stateInflight = null;
+    }
+  };
+
+  // provider 必须是 async ({ signal }) => ({ snapshotAt, values: [{ labels, value }] })。
+  // 两个关键约束：
+  // 1. 先按 metricName 分派再判 status，避免 if/else 链把 pending 吞进 waiting 分支
+  //    （旧实现里 pending 永远命中 waiting 分支，task.pending 拿不到任何值）。
+  // 2. fetchCurrentState 按 (type,runnerType,status) 分组，而各 gauge 的 labelNames
+  //    粒度更粗：status_count 只有 status，waiting 把 waiting+pending 两类 status 合并。
+  //    必须按目标 metric 的 labelNames 聚合求和，保证输出的 labels 组合唯一——
+  //    v2 的 _refreshFromProvider 用 ensureSeries(labels) 定位 series，同 labels 多次
+  //    set 会互相覆盖，逐行 push 会丢数（3 个 running 分组只剩最后 1 个）。
+  const PROVIDER_LABELS = {
+    [TASK_STATUS_COUNT]: ['status'],
+    [TASK_WAITING]: ['type', 'runnerType'],
+    [TASK_RUNNING]: ['type', 'runnerType'],
+    [TASK_PENDING]: ['type', 'runnerType']
+  };
+  const makeProvider =
+    metricName =>
+    async ({ signal } = {}) => {
+      const state = await fetchCurrentState();
+      const labelNames = PROVIDER_LABELS[metricName] || ['type', 'runnerType'];
+      const acc = new Map();
+      const add = (labels, value) => {
+        const key = labelNames.map(k => labels[k]).join('|');
+        const prev = acc.get(key);
+        if (prev) prev.value += value;
+        else acc.set(key, { labels, value });
+      };
+      for (const row of state.rows) {
+        const type = row.type || 'unknown';
+        const runnerType = row.runnerType || 'manual';
+        const status = row.status || 'unknown';
+        const count = Number(row.count) || 0;
+        if (metricName === TASK_STATUS_COUNT) {
+          add({ status }, count);
+        } else if (metricName === TASK_WAITING && (status === 'waiting' || status === 'pending')) {
+          add({ type, runnerType }, count);
+        } else if (metricName === TASK_RUNNING && status === 'running') {
+          add({ type, runnerType }, count);
+        } else if (metricName === TASK_PENDING && status === 'pending') {
+          add({ type, runnerType }, count);
+        }
+      }
+      return { snapshotAt: state.snapshotAt, values: [...acc.values()] };
+    };
+
+  // 一次性注册全部指标（含带 provider 的 4 个 gauge），不再分两步覆盖注册。
+  registerTaskMetrics(engine, makeProvider);
 
   // ─── queryStatistics (history 接口) ───
   const queryStatistics = async ({ range = '7d', timezone, type, runnerType }) => {
@@ -527,16 +116,32 @@ module.exports = fp(async (fastify, options) => {
       ...buildDailyTrendArrays({ dailyMap: {} }, bucketKeys),
       durationTrend: [],
       duration: null,
-      hourlyCompletionTrend: []
+      hourlyCompletionTrend: [],
+      // v2 完整性信号：默认完整；查询失败时显式标注 unrecoverable，
+      // 避免把异常当成"完整且为 0"的统计结果（统计准确性的核心契约）。
+      ...completenessSummary(createCompletenessCollector())
     };
+    const collector = createCompletenessCollector();
     try {
-      const channels = await buildChannels(statisticsServices, type, runnerType);
-      const parsed = await queryBucketedAndParse(statisticsServices, { channels, buckets, timezone, runnerType });
-      if (!parsed) return emptyResult;
-      const hourlyParsed = await queryHourlyChildChannels(statisticsServices, { channels, startTime, endTime, timezone, runnerType });
+      const hourSpecs = buildHourWindowSpecs({ startTime, endTime, timezone });
+      // 日/周/月桶 + 小时窗口合并为单次 query.batch，一次返回全部所需数据
+      const { summaryLists, hourly } = await queryWindowsAndHourly(engine, {
+        summaryWindows: buckets.map(bucket => ({ from: bucket.start, to: bucket.end, period: 'd', time: bucket.start })),
+        hourSpecs,
+        type,
+        runnerType,
+        collector
+      });
+      const flat = [];
+      summaryLists.forEach((list, index) => {
+        const bucketKey = buckets[index].key;
+        for (const item of list) flat.push({ ...item, bucketKey });
+      });
+      const parsed = parseStatList(flat, { timezone, runnerType, resolveDate: item => item.bucketKey });
+      if (!parsed) return { ...emptyResult, ...completenessSummary(collector) };
 
       const { recentTrend, recentTrendByStatus, recentTrendByType } = buildDailyTrendArrays(parsed, bucketKeys);
-      const { hourlyTrend, hourlyCompletionTrend } = buildHourlyTrendArrays(hourlyParsed || createHourlyAccumulator());
+      const { hourlyTrend, hourlyCompletionTrend } = buildHourlyTrendArrays(hourly);
 
       return {
         ...rangeMeta,
@@ -550,11 +155,13 @@ module.exports = fp(async (fastify, options) => {
         durationTrend: parsed.durationTrend,
         duration: buildDurationResult(parsed.duration),
         hourlyTrend,
-        hourlyCompletionTrend
+        hourlyCompletionTrend,
+        ...completenessSummary(collector)
       };
     } catch (e) {
       fastify.log.error(`查询统计数据失败: ${e.message}`);
-      return emptyResult;
+      collector.completeness = 'unrecoverable';
+      return { ...emptyResult, ...completenessSummary(collector) };
     }
   };
 
@@ -604,8 +211,9 @@ module.exports = fp(async (fastify, options) => {
       runnerTypeStats[r.runnerType].total += count;
       if (r.status === 'pending') runnerTypeStats[r.runnerType].pending += count;
       if (['success', 'failed', 'canceled', 'running'].includes(r.status)) runnerTypeStats[r.runnerType].executed += count;
+      // dbStatusCount 的权威来源改为 query.current（见下方）；这里仅作为 provider 失败时的兜底
       if (dbStatusCount[r.status] !== undefined) dbStatusCount[r.status] += count;
-      // 按 runnerType 汇总 running/waiting/pending（来自 DB 实时状态，避免 delta 脏数据）
+      // 按 runnerType 汇总 running/waiting/pending（复合字段需要事实源明细，gauge 无法表达 waitingQueueMaxWait 等）
       if (r.status === 'running') runningByRunnerType[rt] = (runningByRunnerType[rt] || 0) + count;
       if (r.status === 'waiting') waitingByRunnerType[rt] = (waitingByRunnerType[rt] || 0) + count;
       if (r.status === 'pending') pendingByRunnerType[rt] = (pendingByRunnerType[rt] || 0) + count;
@@ -620,6 +228,30 @@ module.exports = fp(async (fastify, options) => {
         runnerTypeStats[r.runnerType].waitingCount += count;
       }
     });
+
+    // 当前状态计数优先走 Gauge 统一入口 query.current（一次拿到全部 status 计数）。
+    // 但必须满足两个前提，否则保留上面 freshly 查到的 DB 事实源值（dbStatusCount）：
+    //   1. 无 type/runnerType 过滤：task.status_count 的 labelNames 只有 ['status']，
+    //      无法表达维度过滤；带过滤时 gauge 返回的是全量，会污染过滤后的计数。
+    //   2. 结果非 stale：v2 provider gate 在 circuit open / timeout 时不抛错，而是返回
+    //      { stale:true, values:[旧快照] }；直接采用会把过期值覆盖新鲜 DB 值（实测确认）。
+    const hasDimensionFilter = Boolean(type || runnerType);
+    if (!hasDimensionFilter) {
+      try {
+        const currentResult = await engine.query.current({ metric: TASK_STATUS_COUNT });
+        const currentValues = (currentResult && currentResult.values) || [];
+        if (currentResult && !currentResult.stale && currentValues.length) {
+          const fromGauge = { pending: 0, waiting: 0, running: 0, success: 0, failed: 0, canceled: 0 };
+          for (const item of currentValues) {
+            const status = item && item.labels && item.labels.status;
+            if (status && fromGauge[status] !== undefined) fromGauge[status] = Number(item.value) || 0;
+          }
+          Object.assign(dbStatusCount, fromGauge);
+        }
+      } catch (e) {
+        fastify.log.error(`读取当前状态 Gauge 失败，回退事实源: ${e.message}`);
+      }
+    }
 
     // Statistics 查询：已完成数据
     // 默认值：DB 实时数据（即使 statistics 服务不可用也能展示 running/waiting/pending）
@@ -648,9 +280,18 @@ module.exports = fp(async (fastify, options) => {
       byTypeByRunnerType: {}
     };
 
+    const collector = createCompletenessCollector();
     try {
-      const channels = await buildChannels(statisticsServices, type, runnerType);
-      const parsed = await queryAndParse(statisticsServices, { channels, startTime: todayStart, endTime: todayEnd, timezone: tz, runnerType });
+      const hourSpecs = buildHourWindowSpecs({ startTime: todayStart, endTime: todayEnd, timezone: tz });
+      // 今日全量汇总 + 24 个小时窗口合并为单次 query.batch
+      const { summaryLists, hourly } = await queryWindowsAndHourly(engine, {
+        summaryWindows: [{ from: todayStart, to: todayEnd, period: 'd', time: todayStart }],
+        hourSpecs,
+        type,
+        runnerType,
+        collector
+      });
+      const parsed = parseStatList(summaryLists[0], { timezone: tz, runnerType });
       if (parsed) {
         totalTasks = parsed.totalTasks + dbStatusCount.running + dbWaitingTotal;
         byStatus = { ...parsed.byStatus, running: dbStatusCount.running, waiting: dbWaitingTotal, pending: 0 };
@@ -659,7 +300,7 @@ module.exports = fp(async (fastify, options) => {
         completedToday = { ...parsed.byRunnerType };
         todayDuration = buildDurationResult(parsed.duration);
 
-        const hourlyArrays = buildHourlyTrendArrays(parsed);
+        const hourlyArrays = buildHourlyTrendArrays(hourly);
 
         // SSE 格式：简化为 {hour, count}，只取当天
         hourlyTrend = hourlyArrays.hourlyTrend.filter(h => h.date === todayStr).map(({ hour, total }) => ({ hour, count: total }));
@@ -679,6 +320,7 @@ module.exports = fp(async (fastify, options) => {
       }
     } catch (e) {
       fastify.log.error(`SSE统计查询失败: ${e.message}`);
+      collector.completeness = 'unrecoverable';
     }
 
     // 补充当前小时的 running/waiting 瞬时状态（来自 DB 实时查询，不受 statistics 服务影响）
@@ -704,13 +346,14 @@ module.exports = fp(async (fastify, options) => {
       hourlyTrendByStatus,
       hourlyTrendByType,
       intervalTrend,
-      todayDuration
+      todayDuration,
+      ...completenessSummary(collector)
     };
   };
 
   // ─── sseStatistics ───
   const sseStatistics = async ({ range = '7d', timezone, type, runnerType, interval }, reply) => {
-    await statisticsServices.sseStream.send(reply, {
+    await engine.sse.send(reply, {
       name: 'taskStatistics',
       params: { type, runnerType, timezone },
       fetchData: async ({ type, runnerType, timezone } = {}) => {

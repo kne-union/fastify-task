@@ -61,7 +61,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       // 模拟数据：服务器 UTC+0 时间 2026-05-28T02:00:00Z
       // 客户端 UTC+8 应显示为 2026-05-28 10:00
       const serverTime = new Date('2026-05-28T02:00:00.000Z');
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -106,18 +106,20 @@ describe('@kne/fastify-task - timezone statistics', function () {
       const serverHour = 20;
       const targetTimezone = ['Asia/Shanghai', 'UTC', 'Pacific/Honolulu', 'America/New_York'].find(tz => dayjs(serverDay).hour(serverHour).minute(0).second(0).millisecond(0).tz(tz).hour() !== serverHour) || 'UTC';
       const expectedTime = dayjs(serverDay).hour(serverHour).minute(0).second(0).millisecond(0).tz(targetTimezone);
+      // v2 通道不再编码小时，小时由事件时间决定；把该小时桶的完成事件时间放在服务端 hour 上
+      const hourEventTime = new Date(expectedTime.valueOf());
 
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'test-type',
-          period: 'd',
-          time: serverDay,
+          period: 'h',
+          time: hourEventTime,
           data: { sum: { total: 1, success: 1, failed: 0, canceled: 0, waitingTime: 100, executionTime: 200, totalTime: 300 } }
         },
         {
-          channel: `test-type:manual:${serverHour}`,
-          period: 'd',
-          time: serverDay,
+          channel: 'test-type:manual',
+          period: 'h',
+          time: hourEventTime,
           data: { sum: { total: 1, success: 1, failed: 0, canceled: 0, waitingTime: 100, executionTime: 200, totalTime: 300 } }
         }
       ]);
@@ -149,7 +151,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       await fastify.ready();
 
       const serverTime = new Date('2026-05-28T02:00:00.000Z');
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -182,7 +184,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
 
       // UTC 时间 2026-05-28T22:00:00Z，在 UTC+8 下是 2026-05-29 06:00
       const serverTime = new Date('2026-05-28T22:00:00.000Z');
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'test-type',
           period: 'h',
@@ -190,10 +192,11 @@ describe('@kne/fastify-task - timezone statistics', function () {
           data: { sum: { total: 2, success: 1, failed: 1, canceled: 0, waitingTime: 500, executionTime: 1000, totalTime: 1500 } }
         },
         {
+          // v2 只有带 runnerType 的明细 series；其合计须等于原 1 段全量汇总（total=2）
           channel: 'test-type:manual',
           period: 'h',
           time: serverTime,
-          data: { sum: { total: 1, success: 1, failed: 0, canceled: 0, waitingTime: 200, executionTime: 500, totalTime: 700 } }
+          data: { sum: { total: 2, success: 1, failed: 1, canceled: 0, waitingTime: 500, executionTime: 1000, totalTime: 1500 } }
         }
       ]);
 
@@ -222,10 +225,10 @@ describe('@kne/fastify-task - timezone statistics', function () {
         status: 'running'
       });
 
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse?timezone=Asia/Shanghai' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData({ timezone: 'Asia/Shanghai' });
 
@@ -253,10 +256,10 @@ describe('@kne/fastify-task - timezone statistics', function () {
         status: 'running'
       });
 
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse?timezone=Asia/Shanghai' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData({ timezone: 'Asia/Shanghai' });
 
@@ -286,7 +289,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       const day1ServerTime = new Date('2026-05-27T22:00:00.000Z');
       const day2ServerTime = new Date('2026-05-28T22:00:00.000Z');
 
-      mockStatQuery(fastify.taskStatistics.services.query, [
+      mockStatQuery(fastify.taskStatistics.query.total, [
         {
           channel: 'test-type',
           period: 'h',
@@ -294,10 +297,11 @@ describe('@kne/fastify-task - timezone statistics', function () {
           data: { sum: { total: 3, success: 2, failed: 1, canceled: 0, waitingTime: 500, executionTime: 1000, totalTime: 1500 } }
         },
         {
+          // v2 明细合计须等于原 1 段全量汇总
           channel: 'test-type:manual',
           period: 'h',
           time: day1ServerTime,
-          data: { sum: { total: 2, success: 1, failed: 1, canceled: 0, waitingTime: 300, executionTime: 800, totalTime: 1100 } }
+          data: { sum: { total: 3, success: 2, failed: 1, canceled: 0, waitingTime: 500, executionTime: 1000, totalTime: 1500 } }
         },
         {
           channel: 'test-type',
@@ -309,7 +313,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
           channel: 'test-type:manual',
           period: 'h',
           time: day2ServerTime,
-          data: { sum: { total: 2, success: 2, failed: 0, canceled: 0, waitingTime: 200, executionTime: 600, totalTime: 800 } }
+          data: { sum: { total: 4, success: 3, failed: 0, canceled: 1, waitingTime: 600, executionTime: 1200, totalTime: 1800 } }
         }
       ]);
 
@@ -333,7 +337,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       await fastify.ready();
 
       const serverTime = new Date('2026-05-28T22:00:00.000Z');
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -364,7 +368,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       fastify = await createFastify();
       await fastify.ready();
 
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       // 覆盖 parseRange 的 month 分支
       const result1m = await fastify.task.services.queryStatistics({ range: '1m' });
@@ -383,7 +387,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       fastify = await createFastify();
       await fastify.ready();
 
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       const result1m = await fastify.task.services.queryStatistics({ range: '1m', timezone: 'Asia/Shanghai' });
       expect(result1m).to.exist;
@@ -404,7 +408,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       await fastify.task.models.task.create({ type: 'test-type', targetId: 't2', targetType: 'document', runnerType: 'manual', status: 'pending' });
       await fastify.task.models.task.create({ type: 'test-type', targetId: 't3', targetType: 'document', runnerType: 'system', status: 'waiting' });
 
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       // 无 runnerType 过滤
       const resultAll = await fastify.task.services.queryStatistics({ range: '7d' });
@@ -427,7 +431,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       await fastify.task.models.task.create({ type: 'test-type', targetId: 't1', targetType: 'document', runnerType: 'system', status: 'running' });
       await fastify.task.models.task.create({ type: 'test-type', targetId: 't2', targetType: 'document', runnerType: 'manual', status: 'success' });
 
-      fastify.taskStatistics.services.query.resolves({
+      fastify.taskStatistics.query.total.resolvesV1({
         list: [
           {
             channel: 'test-type',
@@ -451,7 +455,7 @@ describe('@kne/fastify-task - timezone statistics', function () {
       });
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse?timezone=Asia/Shanghai' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData({ timezone: 'Asia/Shanghai' });
 
@@ -468,10 +472,10 @@ describe('@kne/fastify-task - timezone statistics', function () {
 
       await fastify.task.models.task.create({ type: 'test-type', targetId: 't1', targetType: 'document', runnerType: 'system', status: 'running' });
 
-      fastify.taskStatistics.services.query.resolves({ list: [] });
+      mockStatQuery(fastify.taskStatistics.query.total, []);
 
       await fastify.inject({ method: 'GET', url: '/api/task/statistics/sse' });
-      const sendArgs = fastify.taskStatistics.services.sseStream.send.firstCall.args;
+      const sendArgs = fastify.taskStatistics.sse.send.firstCall.args;
       const { fetchData } = sendArgs[1];
       const result = await fetchData({});
 

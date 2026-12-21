@@ -1,6 +1,6 @@
 const { expect } = require('chai');
 const sinon = require('sinon');
-const { createTestContext } = require('./helpers/context');
+const { createTestContext, mockStatQuery } = require('./helpers/context');
 
 describe('@kne/fastify-task - 搜索、调度并发与异常分支', function () {
   this.timeout(10000);
@@ -237,11 +237,7 @@ describe('@kne/fastify-task - 搜索、调度并发与异常分支', function ()
         { channel: 'test-type:manual', time: now, data: { sum: { total: 5, success: 4, failed: 1, canceled: 0 } } },
         { channel: 'test-type:system', time: now, data: { sum: { total: 5, success: 4, failed: 0, canceled: 1 } } }
       ];
-      fastify.taskStatistics.services.query.callsFake(async params => {
-        const start = new Date(params.startTime).getTime();
-        const end = new Date(params.endTime).getTime();
-        return { channelMetas: {}, list: list.filter(item => item.time.getTime() >= start && item.time.getTime() <= end) };
-      });
+      mockStatQuery(fastify.taskStatistics.query.total, list);
 
       const result = await fastify.task.services.queryStatistics({ range: '7d', runnerType: 'manual' });
 

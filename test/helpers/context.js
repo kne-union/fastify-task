@@ -306,18 +306,55 @@ const createTestContext = () => {
       createJob: sinon.stub()
     });
 
-    // 模拟 @kne/fastify-statistics
-    app.decorate('taskStatistics', {
-      services: {
-        collect: sinon.stub().resolves(),
-        query: sinon.stub().resolves({ channelMetas: {}, list: [] }),
-        channelMeta: {
-          list: sinon.stub().resolves([{ channel: 'test-type' }])
-        },
-        sseStream: {
-          send: sinon.stub().resolves()
-        }
+    // 模拟 @kne/fastify-statistics v2 门面（无 .services 层）
+    let mockSeriesId = 0;
+    const queryTotalStub = sinon.stub().resolves({ data: 0, _count: 0, values: [] });
+    // resolvesV1({list})：兼容旧的 v1 mock 写法，内部转成 v2 query.total 响应
+    queryTotalStub.resolvesV1 = result => {
+      mockStatQuery(queryTotalStub, (result && result.list) || []);
+      return queryTotalStub;
+    };
+    const sseSendStub = sinon.stub().resolves();
+    // v2 query.batch：内部按序复用 query.total 的 mock 行为，保证现有 mock 数据继续驱动全链路
+    const queryBatchStub = sinon.stub().callsFake(async requests => {
+      const results = [];
+      for (const req of requests || []) {
+        results.push(await queryTotalStub(req));
       }
+      return results;
+    });
+    // v2 query.buckets：复用 query.total 的 mock 行为，按 windowStart 归入 1h 桶。
+    // gives the same list data a bucket-shaped response without a real engine.
+    const queryBucketsStub = sinon.stub().callsFake(async ({ metric, from, to, labels, groupBy }) => {
+      const HOUR = 3600000;
+      const start = new Date(from).getTime();
+      const end = new Date(to).getTime();
+      const byStart = new Map();
+      for (let ws = Math.floor(start / HOUR) * HOUR; ws < end; ws += HOUR) {
+        const bucketEnd = Math.min(ws + HOUR, end);
+        if (bucketEnd <= start) continue;
+        const res = await queryTotalStub({ metric, from: new Date(ws), to: new Date(bucketEnd), labels, groupBy });
+        byStart.set(ws, { windowStart: ws, ...res });
+      }
+      return [...byStart.values()].sort((a, b) => a.windowStart - b.windowStart);
+    });
+    app.decorate('taskStatistics', {
+      register: sinon.stub(),
+      ensureSeries: sinon.stub().callsFake(() => ({ id: `series-${++mockSeriesId}`, seriesKey: 'mock' })),
+      record: sinon.stub(),
+      observe: sinon.stub(),
+      set: sinon.stub(),
+      query: {
+        total: queryTotalStub,
+        batch: queryBatchStub,
+        buckets: queryBucketsStub,
+        current: sinon.stub().resolves({ data: null, values: [] })
+      },
+      sse: { send: sseSendStub },
+      // 兼容旧测试访问的别名（逐步迁移期保留，正式断言用新门面）
+      __queryTotal: queryTotalStub,
+      __queryBatch: queryBatchStub,
+      __sseSend: sseSendStub
     });
 
     // 模拟 log（Fastify内置log，不能重新decorate，用sinon替换方法）
@@ -424,21 +461,75 @@ const createTestContext = () => {
   return { createFastify, reset, restore };
 };
 
-// 模拟 fastify-statistics.query：只返回请求 channels 内、落在 [startTime, endTime) 的条目；
-// 截止到当前时间的窗口包含 endTime（对应实时 data-record 查询）
-const mockStatQuery = (queryStub, list) =>
-  queryStub.callsFake(async ({ channels, startTime, endTime }) => {
-    const channelSet = new Set(channels);
-    const start = new Date(startTime).getTime();
-    const end = new Date(endTime).getTime();
+// 模拟 fastify-statistics v2 的 query.total。
+// 入参仍用 v1 风格 list（channel='type[:runnerType]'、data.sum={total,success,waitingTime...}），
+// 按 metric + groupBy 聚合出 v2 响应（{ data: {groupKey: sum}, _count }），这样现有测试用例的
+// mock 数据无需改写，就能驱动 adapter → parseStatList 全链路。
+const TASK_COMPLETED = 'task.completed';
+const DURATION_FIELDS = {
+  'task.duration.waiting': 'waitingTime',
+  'task.duration.execution': 'executionTime',
+  'task.duration.total': 'totalTime'
+};
+const COMPLETED = ['success', 'failed', 'canceled'];
+
+const parseChannel = ch => {
+  const parts = String(ch || '').split(':');
+  return { type: parts[0] || '', runnerType: parts[1] || '' };
+};
+
+const mockStatQuery = (queryTotalStub, list) =>
+  queryTotalStub.callsFake(async ({ metric, from, to, groupBy, labels }) => {
+    const start = new Date(from).getTime();
+    const end = new Date(to).getTime();
     const endInclusive = end >= Date.now() - 1000;
-    return {
-      channelMetas: {},
-      list: list.filter(item => {
-        const t = new Date(item.time).getTime();
-        return channelSet.has(item.channel) && t >= start && (t < end || (endInclusive && t === end));
-      })
-    };
+    const inRange = (list || []).filter(item => {
+      const t = new Date(item.time).getTime();
+      if (!(t >= start && (t < end || (endInclusive && t === end)))) return false;
+      // v2 query.total 支持 labels 过滤；mock 需按 type/runnerType 收窄，
+      // 否则 runnerType 筛选用例会把所有明细都算进来。
+      const { type, runnerType } = parseChannel(item.channel);
+      if (labels && labels.type && type !== labels.type) return false;
+      if (labels && labels.runnerType && runnerType !== labels.runnerType) return false;
+      return true;
+    });
+
+    // v1 里 1 段 channel（type）是全量汇总，2 段（type:runnerType）是明细。
+    // v2 实际只有带 runnerType 的 series，因此这里优先用 2 段明细；
+    // 某 type 完全没有 2 段时，才把 1 段当作 runnerType='manual' 的明细。
+    const hasTwoSegment = new Set(
+      inRange.filter(i => parseChannel(i.channel).runnerType).map(i => parseChannel(i.channel).type)
+    );
+
+    const data = {};
+    let totalSum = 0;
+    let count = 0;
+    for (const item of inRange) {
+      const { type, runnerType: rawRt } = parseChannel(item.channel);
+      const runnerType = rawRt || (hasTwoSegment.has(type) ? null : 'manual');
+      if (!runnerType) continue; // 1 段汇总，已被 2 段明细覆盖
+      const sum = (item.data || {}).sum || item.data || {};
+      if (metric === TASK_COMPLETED) {
+        for (const status of COMPLETED) {
+          const n = Number(sum[status]) || 0;
+          if (!n) continue;
+          const key = [type, runnerType, status].join('|');
+          data[key] = (data[key] || 0) + n;
+          totalSum += n;
+        }
+        count += Number(sum.total) || 0;
+      } else if (DURATION_FIELDS[metric]) {
+        const field = DURATION_FIELDS[metric];
+        const n = Number(sum[field]) || 0;
+        if (n) {
+          const key = [type, runnerType].join('|');
+          data[key] = (data[key] || 0) + n;
+        }
+        count += Number(sum.total) || 0;
+      }
+    }
+    const grouped = Array.isArray(groupBy) && groupBy.length > 0;
+    return { data: grouped ? data : totalSum, _count: count, values: [] };
   });
 
 module.exports = { createTestContext, mockStatQuery };
