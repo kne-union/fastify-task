@@ -468,7 +468,7 @@ describe('@kne/fastify-task - statistics core queries', function () {
       const clock = sinon.useFakeTimers(new Date('2026-05-28T04:00:00.000Z'));
       let result;
       try {
-        result = await fastify.task.services.queryStatistics({ range: '1m' });
+        result = await fastify.task.services.queryStatistics({ range: '1m', timezone: 'Asia/Shanghai' });
       } finally {
         clock.restore();
       }
