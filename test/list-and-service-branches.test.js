@@ -250,8 +250,8 @@ describe('@kne/fastify-task - list filters and service branches', function () {
     });
   });
 
-  describe('log 超长截断测试', () => {
-    it('should truncate logs when exceeding 100 entries', async () => {
+  describe('log 日志表测试', () => {
+    it('should store logs in the log table without truncation and keep task options untouched', async () => {
       fastify = await createFastify();
       await fastify.ready();
 
@@ -270,7 +270,13 @@ describe('@kne/fastify-task - list filters and service branches', function () {
       }
 
       const task = await fastify.task.services.detail({ id: created.id });
-      expect(task.options.logs.length).to.equal(100);
+      expect(task.options?.logs).to.equal(undefined);
+      const firstPage = await fastify.task.services.listLogs({ taskId: created.id });
+      expect(firstPage.totalCount).to.equal(101);
+      expect(firstPage.pageData).to.have.length(100);
+      expect(firstPage.pageData[0].message).to.equal('Log 100');
+      const secondPage = await fastify.task.services.listLogs({ taskId: created.id, currentPage: 2 });
+      expect(secondPage.pageData.map(item => item.message)).to.deep.equal(['Log 0']);
     });
   });
 

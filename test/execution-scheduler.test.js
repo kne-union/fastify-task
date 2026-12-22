@@ -480,8 +480,8 @@ describe('@kne/fastify-task - execution and scheduler', function () {
 
       const updated = await fastify.task.services.detail({ id: task.id });
       expect(updated.status).to.equal('success');
-      expect(updated.options.logs).to.exist;
-      expect(updated.options.logs[0].message).to.equal('Task log entry');
+      expect((await fastify.task.services.listLogs({ taskId: updated.id })).pageData).to.exist;
+      expect((await fastify.task.services.listLogs({ taskId: updated.id })).pageData[0].message).to.equal('Task log entry');
     });
   });
 

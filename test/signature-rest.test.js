@@ -134,8 +134,8 @@ describe('@kne/fastify-task - signatures and rest endpoints', function () {
       });
 
       const task = await fastify.task.services.detail({ id: created.id });
-      expect(task.options.logs).to.exist;
-      expect(task.options.logs[0].message).to.equal('Test log');
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData).to.exist;
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData[0].message).to.equal('Test log');
     });
 
     it('should fail with invalid signature when secret is set', async () => {
@@ -180,8 +180,8 @@ describe('@kne/fastify-task - signatures and rest endpoints', function () {
       });
 
       const task = await fastify.task.services.detail({ id: created.id });
-      expect(task.options.logs).to.exist;
-      expect(task.options.logs[0].message).to.equal('Test log');
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData).to.exist;
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData[0].message).to.equal('Test log');
     });
   });
 
@@ -287,8 +287,8 @@ describe('@kne/fastify-task - signatures and rest endpoints', function () {
       });
 
       const task = await fastify.task.services.detail({ id: created.id });
-      expect(task.options.logs).to.exist;
-      expect(task.options.logs[0].message).to.equal('Test log');
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData).to.exist;
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData[0].message).to.equal('Test log');
     });
 
     it('callback should work without signature even when secret is set', async () => {
@@ -478,7 +478,58 @@ describe('@kne/fastify-task - signatures and rest endpoints', function () {
       expect(response.statusCode).to.equal(200);
 
       const task = await fastify.task.services.detail({ id: created.id });
-      expect(task.options.logs).to.exist;
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData).to.exist;
+    });
+
+    it('GET /logs should return logs of the given task only, newest first', async () => {
+      fastify = await createFastify();
+      await fastify.ready();
+
+      const created = await fastify.task.services.create({ type: 'test-type', targetId: 'target-1', targetType: 'document' });
+      const other = await fastify.task.services.create({ type: 'test-type', targetId: 'target-2', targetType: 'document' });
+      await fastify.task.services.log({ taskId: created.id, message: 'first', data: { step: 1 } });
+      await fastify.task.services.log({ taskId: created.id, message: 'second' });
+      await fastify.task.services.log({ taskId: other.id, message: 'other' });
+
+      const response = await fastify.inject({ method: 'GET', url: `/api/task/logs?taskId=${created.id}` });
+      expect(response.statusCode).to.equal(200);
+      const body = JSON.parse(response.body);
+      expect(body.totalCount).to.equal(2);
+      expect(body.pageData.map(item => item.message)).to.deep.equal(['second', 'first']);
+      expect(body.pageData[1].data).to.deep.equal({ step: 1 });
+
+      const missing = await fastify.inject({ method: 'GET', url: '/api/task/logs' });
+      expect(missing.statusCode).to.equal(400);
+    });
+
+    it('GET /list should not return output and error, GET /detail returns them', async () => {
+      fastify = await createFastify();
+      await fastify.ready();
+
+      const created = await fastify.task.services.create({ type: 'test-type', targetId: 'target-1', targetType: 'document', input: { name: 'n' } });
+      await fastify.task.services.complete({ id: created.id, status: 'failed', error: '人工失败' });
+      const succeeded = await fastify.task.services.create({ type: 'test-type', targetId: 'target-2', targetType: 'document' });
+      await fastify.task.services.complete({ id: succeeded.id, status: 'success', output: { ok: true } });
+
+      const listBody = JSON.parse((await fastify.inject({ method: 'GET', url: '/api/task/list' })).body);
+      expect(listBody.totalCount).to.equal(2);
+      listBody.pageData.forEach(item => {
+        expect(item).to.not.have.property('output');
+        expect(item).to.not.have.property('error');
+      });
+      expect(listBody.pageData.find(item => String(item.id) === String(created.id)).input).to.deep.equal({ name: 'n' });
+
+      const serviceList = await fastify.task.services.list({});
+      expect(serviceList.pageData.find(item => String(item.id) === String(succeeded.id)).output).to.deep.equal({ ok: true });
+
+      const failedDetail = JSON.parse((await fastify.inject({ method: 'GET', url: `/api/task/detail?id=${created.id}` })).body);
+      expect(failedDetail.status).to.equal('failed');
+      expect(failedDetail.error).to.equal('人工失败');
+      const successDetail = JSON.parse((await fastify.inject({ method: 'GET', url: `/api/task/detail?id=${succeeded.id}` })).body);
+      expect(successDetail.output).to.deep.equal({ ok: true });
+
+      const missing = await fastify.inject({ method: 'GET', url: '/api/task/detail' });
+      expect(missing.statusCode).to.equal(400);
     });
 
     it('POST /callback should process callback with signature via REST', async () => {

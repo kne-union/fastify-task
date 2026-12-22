@@ -38,7 +38,7 @@ const task = obj('任务', {
   pollCount: num('已轮询次数'),
   progress: num('任务进度（0-100）'),
   msg: str('任务消息或错误信息'),
-  options: any('扩展选项，logs 为最近 100 条任务日志（新的在前）'),
+  options: any('扩展选项'),
   createdAt: any('创建时间'),
   updatedAt: any('更新时间')
 });
@@ -97,4 +97,55 @@ const statistics = {
   }
 };
 
-module.exports = { str, num, any, obj, list, success, empty, TASK_STATUS, RUNNER_TYPE, task, taskList, statistics };
+const scheduleStatus = { type: 'string', description: '状态：running 运行中 / paused 已暂停（不再生成新任务，已生成的照常执行）/ ended 已结束 / stopped 当前进程定时器未启动' };
+
+const scheduleList = list(
+  '周期计划列表，默认按下次执行时间升序',
+  obj('周期计划', {
+    id: str('行标识：任务类型，或 类型|目标类型|目标ID'),
+    type: str('任务类型'),
+    namespace: str('任务命名空间'),
+    taskName: str('命名空间内的任务名'),
+    name: { type: 'string', nullable: true, description: '目标名称，如项目名；任务声明自身一行时为 null' },
+    targetType: { type: 'string', nullable: true, description: '目标类型；为 null 表示任务声明自身（整个任务类型）' },
+    targetId: { type: 'string', nullable: true, description: '目标ID；为 null 表示任务声明自身（整个任务类型）' },
+    schedule: obj('执行规则：{ every, unit } 或 { cron }，可含 timezone、sendAt、endAt 等'),
+    endAt: { type: 'string', nullable: true, description: '结束时间，为 null 表示无结束时间' },
+    status: scheduleStatus,
+    running: { type: 'boolean', description: '当前进程是否已启动该周期任务的定时器' },
+    pauseScope: { type: 'string', nullable: true, description: '暂停范围：target 仅该目标被暂停 / type 整个任务类型被暂停（需在任务声明那一行启动）；未暂停为 null' },
+    pausedAt: { type: 'string', nullable: true, description: '暂停时间' },
+    endedAt: { type: 'string', nullable: true, description: '变为已结束的时间' },
+    nextRunAt: { type: 'string', nullable: true, description: '下次执行时间（ISO）；已暂停时为已生成、尚未执行的任务时间，没有或已结束、定时器未启动时为 null' },
+    lastRun: any('最近一次执行 { taskId, status: success|failed, completedAt }，未执行过为 null')
+  })
+);
+
+const scheduleActionResult = obj('操作后的周期计划', {
+  type: str('任务类型'),
+  targetType: { type: 'string', nullable: true, description: '目标类型' },
+  targetId: { type: 'string', nullable: true, description: '目标ID' },
+  status: scheduleStatus,
+  tick: any('启动后立即扫描一次的结果（仅启动返回）'),
+  error: { type: 'string', nullable: true, description: '启动后扫描失败的错误信息（仅启动返回）' }
+});
+
+const taskLogList = {
+  type: 'object',
+  additionalProperties: true,
+  properties: {
+    pageData: list(
+      '当前页日志，新的在前',
+      obj('任务日志', {
+        id: any('日志 ID'),
+        taskId: any('所属任务 ID'),
+        message: str('日志消息'),
+        data: any('日志数据'),
+        createdAt: str('记录时间')
+      })
+    ),
+    totalCount: num('日志总数')
+  }
+};
+
+module.exports = { str, num, any, obj, list, success, empty, TASK_STATUS, RUNNER_TYPE, task, taskList, statistics, scheduleList, scheduleActionResult, taskLogList };

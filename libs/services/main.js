@@ -8,4 +8,5 @@ module.exports = fp(async (fastify, options) => {
   await fastify.register(require('./task'), options);
   await fastify.register(require('./callback'), options);
   await fastify.register(require('./append'), options);
+  await fastify.register(require('./schedule'), options);
 });

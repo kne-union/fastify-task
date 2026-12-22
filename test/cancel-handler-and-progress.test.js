@@ -133,9 +133,9 @@ describe('@kne/fastify-task - cancelHandler 与回调进度上报', function () 
       expect(current.progress).to.equal(40);
       expect(current.completedAt || null).to.equal(null);
       expect(handler.called).to.be.false;
-      expect(current.options.logs).to.have.length(1);
-      expect(current.options.logs[0].message).to.equal('解析中');
-      expect(current.options.logs[0].data).to.deep.equal({ code: 0, data: { step: 'parse' }, message: '解析中', progress: 40 });
+      expect((await fastify.task.services.listLogs({ taskId: current.id })).pageData).to.have.length(1);
+      expect((await fastify.task.services.listLogs({ taskId: current.id })).pageData[0].message).to.equal('解析中');
+      expect((await fastify.task.services.listLogs({ taskId: current.id })).pageData[0].data).to.deep.equal({ code: 0, data: { step: 'parse' }, message: '解析中', progress: 40 });
     });
 
     it('should finish the task with the final callback after progress reports', async () => {
@@ -151,7 +151,7 @@ describe('@kne/fastify-task - cancelHandler 与回调进度上报', function () 
       expect(current.progress).to.equal(100);
       expect(current.output).to.deep.equal({ ok: true });
       expect(handler.calledOnce).to.be.true;
-      expect(current.options.logs[0].data).to.deep.equal({ code: 0, data: { ok: true }, message: 'done' });
+      expect((await fastify.task.services.listLogs({ taskId: current.id })).pageData[0].data).to.deep.equal({ code: 0, data: { ok: true }, message: 'done' });
     });
 
     it('should treat progress 100 as the final result', async () => {
@@ -184,7 +184,7 @@ describe('@kne/fastify-task - cancelHandler 与回调进度上报', function () 
       const current = await fastify.task.services.detail({ id: task.id });
       expect(current.status).to.equal('canceled');
       expect(current.progress).to.equal(0);
-      expect(current.options.logs || []).to.have.length(0);
+      expect((await fastify.task.services.listLogs({ taskId: current.id })).pageData).to.have.length(0);
     });
 
     it('should round fractional progress to an integer', async () => {
@@ -271,7 +271,7 @@ describe('@kne/fastify-task - cancelHandler 与回调进度上报', function () 
       expect(current.progress).to.equal(100);
       expect(handler.calledOnce).to.be.true;
       expect(errorHandler.called).to.be.false;
-      expect(current.options.logs).to.have.length(1);
+      expect((await fastify.task.services.listLogs({ taskId: current.id })).pageData).to.have.length(1);
     });
 
     it('should reject callbacks after the task has failed or been canceled', async () => {
@@ -281,14 +281,14 @@ describe('@kne/fastify-task - cancelHandler 与回调进度上报', function () 
       await expectRejected(fastify.task.services.callback({ id: failed.id, code: 0, data: { ok: true } }));
       const failedTask = await fastify.task.services.detail({ id: failed.id });
       expect(failedTask.status).to.equal('failed');
-      expect(failedTask.options.logs).to.have.length(1);
+      expect((await fastify.task.services.listLogs({ taskId: failedTask.id })).pageData).to.have.length(1);
 
       const canceled = await createTask();
       await fastify.task.services.cancel({ id: canceled.id });
       await expectRejected(fastify.task.services.callback({ id: canceled.id, code: 0, data: { ok: true } }));
       const canceledTask = await fastify.task.services.detail({ id: canceled.id });
       expect(canceledTask.status).to.equal('canceled');
-      expect(canceledTask.options.logs || []).to.have.length(0);
+      expect((await fastify.task.services.listLogs({ taskId: canceledTask.id })).pageData).to.have.length(0);
     });
 
     it('POST /callback should respond 409 once the task is finished', async () => {

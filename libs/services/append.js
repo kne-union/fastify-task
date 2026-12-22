@@ -36,6 +36,9 @@ module.exports = fp(async (fastify, options) => {
         result.tasks.push(declaration.type);
       });
     }
+    if (result.tasks.length > 0 && typeof fastify[options.name].services.startSchedules === 'function') {
+      fastify[options.name].services.startSchedules({ ifStarted: true });
+    }
     return result;
   };
 
