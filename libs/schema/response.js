@@ -102,13 +102,13 @@ const scheduleStatus = { type: 'string', description: '状态：running 运行�
 const scheduleList = list(
   '周期计划列表，默认按下次执行时间升序',
   obj('周期计划', {
-    id: str('行标识：任务类型，或 类型|目标类型|目标ID'),
+    id: str('行标识：类型|目标类型|目标ID；整个类型暂停时那一行为 类型||'),
     type: str('任务类型'),
     namespace: str('任务命名空间'),
     taskName: str('命名空间内的任务名'),
-    name: { type: 'string', nullable: true, description: '目标名称，如项目名；任务声明自身一行时为 null' },
-    targetType: { type: 'string', nullable: true, description: '目标类型；为 null 表示任务声明自身（整个任务类型）' },
-    targetId: { type: 'string', nullable: true, description: '目标ID；为 null 表示任务声明自身（整个任务类型）' },
+    name: { type: 'string', nullable: true, description: '目标名称，如项目名；整个类型暂停那一行为 null' },
+    targetType: { type: 'string', nullable: true, description: '目标类型；为 null 表示整个任务类型（仅在整个类型暂停时出现）' },
+    targetId: { type: 'string', nullable: true, description: '目标ID；为 null 表示整个任务类型（仅在整个类型暂停时出现）' },
     schedule: obj('执行规则：{ every, unit } 或 { cron }，可含 timezone、sendAt、endAt 等'),
     endAt: { type: 'string', nullable: true, description: '结束时间，为 null 表示无结束时间' },
     status: scheduleStatus,

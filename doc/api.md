@@ -122,7 +122,7 @@
 
 #### GET `{prefix}/schedules`
 
-获取周期计划列表，需 `read` 权限，默认按下次执行时间升序。数据来自周期计划表（每轮周期扫描同步，每个目标一行）；某任务类型还没有计划时显示任务声明自身一行。该接口不调用 `query`、不创建任务。
+获取周期计划列表，需 `read` 权限，默认按下次执行时间升序。数据来自周期计划表（每轮周期扫描同步，每个目标一行），只列出确实要生成任务的目标；周期扫描本身只是保底机制，不单独成行，某任务类型没有目标时该类型不出现在列表里，仅在整个类型被暂停时列出类型那一行（便于启动）。该接口不调用 `query`、不创建任务。
 
 参数（query，结构同 `GET {prefix}/list`，也支持 `filter[key]=value` 扁平写法）：
 
@@ -137,13 +137,13 @@
 
 | 字段       | 类型          | 说明                                                                     |
 | ---------- | ------------- | ------------------------------------------------------------------------ |
-| id         | string        | 行标识：任务类型，或 `类型\|目标类型\|目标ID`                            |
+| id         | string        | 行标识：`类型\|目标类型\|目标ID`；整个类型暂停时那一行为 `类型\|\|`      |
 | type       | string        | 任务类型                                                                 |
 | namespace  | string        | 任务命名空间                                                             |
 | taskName   | string        | 命名空间内的任务名                                                       |
 | name       | string / null | 目标名称                                                                 |
-| targetType | string / null | 目标类型；为 `null` 表示任务声明自身（整个任务类型）                     |
-| targetId   | string / null | 目标ID；为 `null` 表示任务声明自身（整个任务类型）                       |
+| targetType | string / null | 目标类型；为 `null` 表示整个任务类型（仅在整个类型暂停时出现）           |
+| targetId   | string / null | 目标ID；为 `null` 表示整个任务类型（仅在整个类型暂停时出现）             |
 | schedule   | object        | 执行规则：`{ every, unit }` 或 `{ cron }`，可含 `timezone`、`sendAt`、`endAt` |
 | endAt      | string / null | 结束时间，`null` 表示无结束时间                                          |
 | status     | string        | `running` 运行中 / `paused` 已暂停 / `ended` 已结束 / `stopped` 当前进程定时器未启动 |
@@ -671,7 +671,9 @@ fastify.register(require('@kne/fastify-task'), {
 | options    | object | 否   | 额外写入任务 `options`                                               |
 | scriptName / userId / priority / maxRetries / timeout | - | 否 | 同 `services.create` |
 
-> **关键设计**：创建的任务写入 `options.scheduleKey = type|targetType|targetId|执行时间`（有 `runAt` 时为 `runAt`，否则为节拍时间）与 `options.scheduledAt`，同一时间同一目标只创建一次（按 `options.scheduleKey` 在数据库侧精确匹配，不受传入的 `prevTickAt` 影响），可安全重复调用 `scheduleTick`；已取消的任务不参与去重，`refreshSchedule` 正是先取消尚未到期的周期任务（`options.scheduleKey` 存在、`startTime` 晚于当前时间的 `pending` 任务；已到期等待执行的任务照常执行，手动创建的任务不受影响）再立即节拍重建，取消时会触发任务声明的 `cancelHandler`。`refreshSchedule` 回源失败时清除缓存并直接返回，不取消任何任务，下一次节拍会再次回源。同一进程内同一类型的 `scheduleTick` 与 `refreshSchedule` 串行执行，不会因并发建出重复任务。服务重启期间错过的节拍不会补跑；定时器在本次节拍执行完后再计算下一节拍。单个条目创建失败只记日志并计入 `failed`，`query` 抛错时本次节拍跳过、定时器继续。多实例部署时每个实例都会执行节拍，去重依赖查询已有任务，跨实例并发写入存在极小窗口，需要严格单发时请只在一个实例开启 `scheduleOnStart`。
+> **关键设计**：创建的任务写入 `options.scheduleKey = type|targetType|targetId|执行时间`（有 `runAt` 时为 `runAt`，否则为节拍时间）与 `options.scheduledAt`，同一时间同一目标只创建一次（按 `options.scheduleKey` 在数据库侧精确匹配，不受传入的 `prevTickAt` 影响），可安全重复调用 `scheduleTick`；已取消的任务不参与去重，`refreshSchedule` 正是先取消尚未到期的周期任务（`options.scheduleKey` 存在、`startTime` 晚于当前时间的 `pending` 任务；已到期等待执行的任务照常执行，手动创建的任务不受影响）再立即节拍重建，取消时会触发任务声明的 `cancelHandler`。`refreshSchedule` 回源失败时清除缓存并直接返回，不取消任何任务，下一次节拍会再次回源。同一进程内同一类型的 `scheduleTick` 与 `refreshSchedule` 串行执行，不会因并发建出重复任务。服务重启期间错过的节拍不会补跑；定时器在本次节拍执行完后再计算下一节拍。单个条目创建失败只记日志并计入 `failed`，`query` 抛错时本次节拍跳过、定时器继续。
+
+> **多实例部署**：定时器触发的每次巡检先调用 `fastify.KVCache.acquire(key, value, ttl)` 抢锁，同一节拍只有抢到的实例执行 `query` 并创建任务，其他实例跳过本轮、照常排期下一轮。锁 key 为 `fastify-task:{options.name}:schedule-lock:{type}`，value 含实例标识与节拍时间；ttl 为本节拍到下一节拍间隔的一半（秒，至少 1 秒，如 5 分钟节拍为 150 秒），到期自动失效，下一轮任一实例都可抢到，可容忍实例间不超过半个间隔的时钟偏差。抢锁出错时记录日志并跳过本轮，避免重复建任务。`refreshSchedule`、`pauseSchedule` / `resumeSchedule` 与手动调用 `scheduleTick` 不抢锁。抢锁需要 `@kne/fastify-kv-cache >= 0.1.2`（pg / redis 模式均支持）；未注册 `fastify.KVCache` 或其不支持 `acquire` 时退回每个实例都巡检（去重依赖查询已有任务，跨实例并发写入存在极小窗口），并在 `startSchedules` 启动时打印一次警告，此时需要严格单发请只在一个实例开启 `scheduleOnStart`。
 
 #### 成功与错误处理
 
