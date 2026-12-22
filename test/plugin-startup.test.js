@@ -123,7 +123,7 @@ describe('@kne/fastify-task - 插件启动与真实数据库', function () {
   });
 
   describe('周期任务声明列表', () => {
-    it('should list registered schedule declarations through the schedules route', async () => {
+    it('should not list the scan itself when a type has no target plans, only when the whole type is paused', async () => {
       const { fastify } = await createApp({
         taskOptions: {
           scheduleOnStart: false,
@@ -137,30 +137,38 @@ describe('@kne/fastify-task - 插件启动与真实数据库', function () {
       await fastify.ready();
       await fastify.sequelize.instance.sync();
       fastify.task.services.startSchedules();
-      const response = await fastify.inject({ method: 'GET', url: '/api/task/schedules' });
+      const get = async () => {
+        const response = await fastify.inject({ method: 'GET', url: '/api/task/schedules' });
+        const body = JSON.parse(response.body);
+        return { statusCode: response.statusCode, list: body.data || body };
+      };
+      const empty = await get();
+      await fastify.task.services.pauseSchedule({ type: 'scan-type' });
+      const typePaused = await get();
+      await fastify.task.services.resumeSchedule({ type: 'scan-type' });
+      const afterResume = await get();
       fastify.task.services.stopSchedules();
       await fastify.close();
 
-      const body = JSON.parse(response.body);
-      const list = body.data || body;
-      expect(response.statusCode).to.equal(200);
-      expect(list.map(item => item.type).sort()).to.deep.equal(['cron-type', 'scan-type']);
-      const scan = list.find(item => item.type === 'scan-type');
-      expect(scan).to.include({ id: 'scan-type', name: null, running: true, status: 'running', lastRun: null });
-      expect(scan.schedule).to.deep.equal({ every: 5, unit: 'minute' });
-      expect(new Date(scan.nextRunAt).getTime() % (5 * 60 * 1000)).to.equal(0);
-      const cron = list.find(item => item.type === 'cron-type');
-      expect(cron).to.include({ running: true });
-      expect(cron.schedule).to.deep.equal({ cron: '0 9 * * *', timezone: 'Asia/Shanghai' });
+      expect(empty.statusCode).to.equal(200);
+      expect(empty.list).to.deep.equal([]);
+      expect(typePaused.list).to.have.length(1);
+      expect(typePaused.list[0]).to.include({ id: 'scan-type||', type: 'scan-type', name: null, targetId: null, status: 'paused', pauseScope: 'type' });
+      expect(typePaused.list[0].schedule).to.deep.equal({ every: 5, unit: 'minute' });
+      expect(afterResume.list).to.deep.equal([]);
     });
 
     it('should report schedules as not running before startSchedules', async () => {
-      const { fastify } = await createApp({ taskOptions: { scheduleOnStart: false, task: { 'scan-type': { handler: async () => {}, schedule: { every: 1, unit: 'hour' }, query: async () => [] } } } });
+      const runAt = new Date(Date.now() + 3600 * 1000).toISOString();
+      const { fastify } = await createApp({
+        taskOptions: { scheduleOnStart: false, task: { 'scan-type': { handler: async () => {}, schedule: { every: 1, unit: 'hour' }, query: async () => [{ targetType: 'project', targetId: '1', name: '项目A', runAt }] } } }
+      });
       await fastify.ready();
       await fastify.sequelize.instance.sync();
+      await fastify.task.services.scheduleTick({ type: 'scan-type' });
       const [item] = await fastify.task.services.listSchedules();
       await fastify.close();
-      expect(item).to.include({ type: 'scan-type', running: false, status: 'stopped', nextRunAt: null });
+      expect(item).to.include({ type: 'scan-type', targetId: '1', running: false, status: 'stopped', nextRunAt: null });
     });
 
     it('should list plans synced by ticks without calling query, and mark expired or missing targets as ended', async () => {
@@ -217,7 +225,7 @@ describe('@kne/fastify-task - 插件启动与真实数据库', function () {
       expect(scans[0]).to.include({ status: 'running', endAt: null, lastRun: null });
       expect(scans[2]).to.include({ status: 'ended', nextRunAt: null });
       expect(scans[2].endedAt).to.be.a('string');
-      expect(list.find(item => item.type === 'broken-type')).to.include({ id: 'broken-type', status: 'running' });
+      expect(list.find(item => item.type === 'broken-type')).to.be.undefined;
       expect(afterRemove.find(item => item.targetId === '2')).to.include({ status: 'ended', nextRunAt: null });
     });
 
@@ -266,9 +274,9 @@ describe('@kne/fastify-task - 插件启动与真实数据库', function () {
       fastify.task.services.stopSchedules();
       await fastify.close();
 
-      expect(ids(byDefault)).to.deep.equal(['scan-type|project|2', 'scan-type|project|3', 'scan-type|project|1', 'other-type']);
+      expect(ids(byDefault)).to.deep.equal(['scan-type|project|2', 'scan-type|project|3', 'scan-type|project|1']);
       expect(ids(byName)).to.deep.equal(['scan-type|project|3', 'scan-type|project|1']);
-      expect(ids(byType)).to.deep.equal(['other-type']);
+      expect(ids(byType)).to.deep.equal([]);
       expect(ids(failed)).to.deep.equal(['scan-type|project|1']);
       expect(ids(neverRun)).to.deep.equal(['scan-type|project|2']);
       expect(ids(stopped)).to.deep.equal([]);

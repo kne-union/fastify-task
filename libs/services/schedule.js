@@ -1,4 +1,5 @@
 const fp = require('fastify-plugin');
+const { randomUUID } = require('node:crypto');
 const getTaskServiceContext = require('../helpers/task-service-context');
 const { getNextScheduleTime, getPrevScheduleTime } = require('../helpers/schedule');
 const { normalizeListQuery, normalizeSortDirection } = require('../helpers/list-query');
@@ -28,7 +29,10 @@ const filterSchedules = (list, filter = {}) => {
   return list.filter(
     item =>
       (!filter.type || item.type === filter.type) &&
-      (!keyword || String(item.name || '').toLowerCase().includes(keyword)) &&
+      (!keyword ||
+        String(item.name || '')
+          .toLowerCase()
+          .includes(keyword)) &&
       (!filter.status || item.status === filter.status) &&
       (!filter.lastRunStatus || (filter.lastRunStatus === 'none' ? !item.lastRun : item.lastRun?.status === filter.lastRunStatus)) &&
       inTimeRange(item.nextRunAt, filter.nextRunAt)
@@ -96,6 +100,26 @@ module.exports = fp(async (fastify, options) => {
 
   const getCacheKey = type => `fastify-task:${options.name}:schedule:${type}`;
 
+  const instanceId = randomUUID();
+  let lockWarned = false;
+
+  const canAcquire = () => typeof fastify.KVCache?.acquire === 'function';
+
+  /**
+   * 定时巡检前抢锁，多实例同一节拍只有抢到的实例执行。锁 key 不含节拍时间，ttl 取到下一节拍间隔的一半后自动失效，
+   * 可容忍实例间不超过半个间隔的时钟偏差。没有 KVCache.acquire 时每个实例都执行；抢锁出错时跳过本轮，宁可少一轮也不重复建任务。
+   */
+  const acquireTick = async ({ type, tickAt, nextTickAt }) => {
+    if (!canAcquire()) return true;
+    const ttl = Math.max(1, Math.floor((nextTickAt - tickAt) / 2000));
+    try {
+      return await fastify.KVCache.acquire(`fastify-task:${options.name}:schedule-lock:${type}`, { instanceId, tickAt: new Date(tickAt).toISOString() }, ttl);
+    } catch (e) {
+      fastify.log.error({ err: e, type }, '周期任务巡检抢锁失败，跳过本轮');
+      return false;
+    }
+  };
+
   const getScheduledDeclarations = () => Object.values(context.options.taskRegistry || {}).filter(declaration => declaration.schedule && typeof declaration.query === 'function');
 
   const buildScheduleKey = ({ type, targetType, targetId, tickAt }) => [type, targetType == null ? '' : targetType, targetId == null ? '' : targetId, new Date(tickAt).toISOString()].join('|');
@@ -115,8 +139,7 @@ module.exports = fp(async (fastify, options) => {
     return task || null;
   };
 
-  const matchTarget = (item, { targetType, targetId }) =>
-    (targetType == null || item.targetType === targetType) && (targetId == null || String(item.targetId) === String(targetId));
+  const matchTarget = (item, { targetType, targetId }) => (targetType == null || item.targetType === targetType) && (targetId == null || String(item.targetId) === String(targetId));
 
   const isBlank = value => value == null || value === '';
 
@@ -244,11 +267,7 @@ module.exports = fp(async (fastify, options) => {
       }
       try {
         const pending = await models.task.findAll({
-          where: Object.assign(
-            { type: declaration.type, status: 'pending', startTime: { [Op.gt]: new Date() } },
-            targetType == null ? {} : { targetType },
-            targetId == null ? {} : { targetId }
-          )
+          where: Object.assign({ type: declaration.type, status: 'pending', startTime: { [Op.gt]: new Date() } }, targetType == null ? {} : { targetType }, targetId == null ? {} : { targetId })
         });
         for (const task of pending.filter(item => item.options?.scheduleKey)) {
           await fastify[options.name].services.cancel({ id: task.id });
@@ -366,7 +385,9 @@ module.exports = fp(async (fastify, options) => {
       const next = getNextScheduleTime(declaration.schedule, from);
       wait(next, async () => {
         try {
-          await scheduleTick({ type, tickAt: next });
+          if (await acquireTick({ type, tickAt: next, nextTickAt: getNextScheduleTime(declaration.schedule, next) })) {
+            await scheduleTick({ type, tickAt: next });
+          }
         } catch (e) {
           fastify.log.error({ err: e, type }, '周期任务查询失败');
         }
@@ -382,6 +403,10 @@ module.exports = fp(async (fastify, options) => {
     if (ifStarted && !started) return [...timers.keys()];
     started = true;
     getScheduledDeclarations().forEach(startSchedule);
+    if (!lockWarned && timers.size > 0 && !canAcquire()) {
+      lockWarned = true;
+      fastify.log.warn('fastify.KVCache 未注册或不支持 acquire（需 @kne/fastify-kv-cache >= 0.1.2），多实例部署时每个实例都会执行周期巡检，可能重复巡检');
+    }
     return [...timers.keys()];
   };
 
@@ -394,11 +419,7 @@ module.exports = fp(async (fastify, options) => {
   /** 最近一次执行结束的周期任务；不传目标时取该类型任意目标 */
   const findLastRun = async ({ type, targetType, targetId }) => {
     const [task] = await models.task.findAll({
-      where: Object.assign(
-        { type, status: { [Op.in]: ['success', 'failed'] }, 'options.scheduleKey': { [Op.ne]: null } },
-        targetType == null ? {} : { targetType },
-        targetId == null ? {} : { targetId }
-      ),
+      where: Object.assign({ type, status: { [Op.in]: ['success', 'failed'] }, 'options.scheduleKey': { [Op.ne]: null } }, targetType == null ? {} : { targetType }, targetId == null ? {} : { targetId }),
       order: [['completedAt', 'DESC']],
       limit: 1
     });
@@ -408,11 +429,7 @@ module.exports = fp(async (fastify, options) => {
   /** 已暂停的计划不再生成新任务，下次执行只看已建好、尚未执行的周期任务 */
   const findPendingRunAt = async ({ type, targetType, targetId }) => {
     const [task] = await models.task.findAll({
-      where: Object.assign(
-        { type, status: 'pending', 'options.scheduleKey': { [Op.ne]: null } },
-        targetType == null ? {} : { targetType },
-        targetId == null ? {} : { targetId }
-      ),
+      where: Object.assign({ type, status: 'pending', 'options.scheduleKey': { [Op.ne]: null } }, targetType == null ? {} : { targetType }, targetId == null ? {} : { targetId }),
       order: [['startTime', 'ASC']],
       limit: 1
     });
@@ -465,14 +482,14 @@ module.exports = fp(async (fastify, options) => {
   };
 
   /**
-   * 周期计划列表：读取周期计划表（由周期扫描同步），不调用 query、不创建任务；某类型还没有计划时显示任务声明自身一行。
+   * 周期计划列表：读取周期计划表（由周期扫描同步），不调用 query、不创建任务；只列出各目标的计划，
+   * 周期扫描本身只是保底机制不单独成行，仅在整个任务类型被暂停时列出类型那一行（便于启动）。
    * status：running 运行中 / paused 已暂停 / ended 已结束 / stopped 当前进程定时器未启动。
    * 已暂停时下次执行为已生成、尚未执行的任务时间（没有则为空），已结束为空。
    * 支持 filter / sort（同 list 的结构与扁平 query 参数），见 filterSchedules / sortSchedules。
    */
   const listSchedules = async (query = {}) => {
     const { filter, sort } = normalizeListQuery(query);
-    const now = Date.now();
     const toIso = value => (value ? new Date(value).toISOString() : null);
     const groups = await Promise.all(
       getScheduledDeclarations().map(async declaration => {
@@ -480,47 +497,31 @@ module.exports = fp(async (fastify, options) => {
         const running = timers.has(type);
         const base = { type, namespace, taskName, running };
         const plans = await findPlans(type);
-        if (plans.length === 0) {
-          return [
-            Object.assign({}, base, {
-              id: type,
-              name: null,
-              targetType: null,
-              targetId: null,
-              schedule,
-              endAt: null,
-              status: running ? 'running' : 'stopped',
-              pauseScope: null,
-              pausedAt: null,
-              endedAt: null,
-              nextRunAt: running ? toIso(getNextScheduleTime(schedule, now)) : null,
-              lastRun: await findLastRun({ type })
-            })
-          ];
-        }
         const typePaused = plans.some(plan => isTypeTarget(plan) && plan.status === 'paused');
         return Promise.all(
-          plans.map(async plan => {
-            const target = toTarget(plan);
-            const isType = isTypeTarget(target);
-            const selfPaused = plan.status === 'paused';
-            const status = plan.status === 'ended' ? 'ended' : selfPaused || typePaused ? 'paused' : running ? 'running' : 'stopped';
-            let nextRunAt = null;
-            if (status === 'running') nextRunAt = plan.nextRunAt ? toIso(plan.nextRunAt) : isType ? toIso(getNextScheduleTime(plan.schedule || schedule, now)) : null;
-            if (status === 'paused') nextRunAt = await findPendingRunAt(Object.assign({ type }, target));
-            return Object.assign({}, base, target, {
-              id: [type, target.targetType ?? '', target.targetId ?? ''].join('|'),
-              name: plan.name ?? null,
-              schedule: plan.schedule || schedule,
-              endAt: toIso(plan.endAt),
-              status,
-              pauseScope: status !== 'paused' ? null : selfPaused && !isType ? 'target' : 'type',
-              pausedAt: toIso(selfPaused ? plan.pausedAt : null),
-              endedAt: toIso(plan.endedAt),
-              nextRunAt,
-              lastRun: await findLastRun(Object.assign({ type }, target))
-            });
-          })
+          plans
+            .filter(plan => !isTypeTarget(plan) || plan.status === 'paused')
+            .map(async plan => {
+              const target = toTarget(plan);
+              const isType = isTypeTarget(target);
+              const selfPaused = plan.status === 'paused';
+              const status = plan.status === 'ended' ? 'ended' : selfPaused || typePaused ? 'paused' : running ? 'running' : 'stopped';
+              let nextRunAt = null;
+              if (status === 'running') nextRunAt = toIso(plan.nextRunAt);
+              if (status === 'paused') nextRunAt = await findPendingRunAt(Object.assign({ type }, target));
+              return Object.assign({}, base, target, {
+                id: [type, target.targetType ?? '', target.targetId ?? ''].join('|'),
+                name: plan.name ?? null,
+                schedule: plan.schedule || schedule,
+                endAt: toIso(plan.endAt),
+                status,
+                pauseScope: status !== 'paused' ? null : selfPaused && !isType ? 'target' : 'type',
+                pausedAt: toIso(selfPaused ? plan.pausedAt : null),
+                endedAt: toIso(plan.endedAt),
+                nextRunAt,
+                lastRun: await findLastRun(Object.assign({ type }, target))
+              });
+            })
         );
       })
     );
