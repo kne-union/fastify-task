@@ -15,7 +15,7 @@ npm i --save @kne/fastify-task
 `@kne/fastify-task` 是一个 Fastify 插件，用于任务编排、执行状态追踪、结果回调、日志记录和统计分析。插件支持 **system 自动执行
 ** 与 **manual 手动完成** 两种模式，适合处理导出、同步、通知、外部异步回调等后台任务场景。
 
-> **MCP**：除任务列表查询（`GET …/list`）与重试（`POST …/retry`）外，其余 HTTP 接口 schema 带 `'x-mcp-deny': true`，配合 `@kne/fastify-mcp` 不进入 MCP catalog / allowlist。
+> **MCP**：查询接口（`GET …/list`、`GET …/detail`、`GET …/logs`、`GET …/schedules`、`GET …/statistics`）与 `POST …/retry` 对 MCP 开放；其余 HTTP 接口（其他写操作与 `GET …/statistics/sse` 长连接）schema 带 `'x-mcp-deny': true`，配合 `@kne/fastify-mcp` 不进入 MCP catalog / allowlist。
 
 #### 核心架构与流程
 
@@ -26,7 +26,9 @@ pending（待执行）
   ├→ manual：services.complete → success / failed
   └→ system：cron 触发 runner
         ↓
-      checkTimeout（检测 running / waiting 超时任务）
+      resetAll staleOnly（回收无心跳超过 recoverRunningTaskAfter 的 running）
+        ↓
+      checkTimeout（检测 running / waiting 超时任务；心跳中断的系统任务交给僵死回收）
         ↓
       claimPendingTasks（按优先级与 startTime 原子认领）
         ↓
@@ -67,6 +69,7 @@ pending（待执行）
 | 模式     | runnerType | 触发方式                     | 说明                          |
 | -------- | ---------- | ---------------------------- | ----------------------------- |
 | 系统自动 | `system`   | cron 定时调度 `runner`       | 按优先级和 startTime 自动执行 |
+| 周期创建 | `system`   | 任务声明的 `schedule` 节拍   | 每个节拍调用业务 `query`，按返回条目创建系统任务 |
 | 手动执行 | `manual`   | 用户通过 `complete` 接口完成 | 任务创建后等待人工操作        |
 
 ##### 调度与恢复
@@ -87,7 +90,7 @@ pending（待执行）
 | 定时任务调度   | 基于 cron 表达式定时执行系统任务                                   |
 | 任务状态追踪   | 实时追踪进度、轮询结果                                             |
 | 异步回调支持   | 支持 `next` → `processNext`/`callback` 回调链路                    |
-| 日志记录       | 任务执行日志，最多保留 100 条                                      |
+| 日志记录       | 任务执行日志写入独立日志表，`GET …/logs` 按任务查询                |
 | 优先级与依赖   | 优先级排序 + 父子任务链式执行                                      |
 | 自动重试       | 指数退避重试策略                                                   |
 | 超时控制       | 全局执行超时和任务级超时均使用毫秒，超时自动标记 failed            |
@@ -95,6 +98,7 @@ pending（待执行）
 | 插件任务注册   | 插件可通过 `append` 注册自己的任务目录、脚本名、处理函数和错误处理 |
 | 链式任务       | 支持通过 `next` 声明后续任务，按当前输出创建下一任务               |
 | 统计面板       | 任务统计数据查询 + SSE 实时推送                                    |
+| 声明式周期任务 | 任务声明配置 `schedule` + `query`，按分钟到年或 cron 周期查询业务数据并创建任务，同一节拍去重；可声明 `source` 由插件缓存回源数据，业务变更时调用 `refreshSchedule` 回源并立即重建；每个目标的周期计划落表，可暂停 / 启动，过了结束时间自动结束 |
 
 #### 使用方法
 
@@ -121,10 +125,7 @@ fastify.register(require('@kne/fastify-task'), {
       },
       errorHandler: async ({ task, error }) => {
         // 可选：当前任务类型自己的错误处理
-      },
-      // 可选：覆盖全局无心跳僵死回收策略（退避起点 = recoverRunningTaskAfter）
-      recoverRunningTaskAfter: 2 * 60 * 60 * 1000,
-      recoverRunningMaxRetries: 3
+      }
     }
   }
 });
@@ -132,8 +133,8 @@ fastify.register(require('@kne/fastify-task'), {
 
 ##### 任务声明与命名空间
 
-任务类型可以由主项目注册时的 `task` 配置声明，也可以由其他插件通过 `append` 动态声明。声明对象支持 `handler`、`errorHandler`、
-`next` 以及僵死回收字段（`recoverRunningTaskAfter` / `recoverRunningMaxRetries`），其中 `handler` 可省略；只要任务类型已经声明并存在对应执行脚本，就可以创建和执行任务。
+任务类型可以由主项目注册时的 `task` 配置声明，也可以由其他插件通过 `append` 动态声明。声明对象支持 `handler`、`errorHandler` 和
+`next`，其中 `handler` 可省略；只要任务类型已经声明并存在对应执行脚本，就可以创建和执行任务。
 
 | 声明来源      | 默认命名空间   | 任务名解析规则                                                  |
 | ------------- | -------------- | --------------------------------------------------------------- |
@@ -498,7 +499,7 @@ const signature = generateSignature({
 | `maxPollTimes`               | number        | 否   | `20`             | 最大轮询次数                                                                                               |
 | `pollInterval`               | number        | 否   | `10000`          | 轮询间隔（毫秒）                                                                                           |
 | `taskTimeout`                | number        | 否   | `1800000`        | 任务执行超时时间（毫秒），0 表示不超时                                                                     |
-| `recoverRunningTaskAfter`    | number / null | 否   | `null`           | 僵死 running 无心跳窗口（毫秒，看 `updatedAt`）；未传默认 **1 小时**；同时作为指数退避起点。类型声明可覆盖 |
+| `recoverRunningTaskAfter`    | number / null | 否   | `null`           | 僵死 running 无心跳窗口（毫秒，看 `updatedAt`）；未传默认 **1 小时**；`0` 表示禁用僵死回收；同时作为指数退避起点。类型声明可覆盖 |
 | `recoverRunningMaxRetries`   | number        | 否   | `0`              | 无心跳回收最大重试次数（与任务 `retryCount` 共用）；全局默认 **0=不重试直接 failed**。类型可覆盖 |
 | `recoverRunningTasksOnStart` | boolean       | 否   | `true`           | 启动/周期 runner 是否处理陈旧 running 任务                                                                   |
 | `retryBaseDelay`             | number        | 否   | `5000`           | 重试基础延迟（毫秒），实际延迟 = `retryBaseDelay * 2^(retryCount-1)`                                       |
@@ -506,12 +507,14 @@ const signature = generateSignature({
 | `cancelHandler`              | function      | 否   | -                | 全局取消处理函数，任务级 `cancelHandler` 未配置时调用，任务被取消后触发                                    |
 | `getUserModel`               | function      | 否   | -                | 获取用户 Model 的函数                                                                                      |
 | `getAuthenticate`            | function      | 否   | -                | 获取认证中间件的函数                                                                                       |
-| `task`                       | object        | 否   | `{}`             | 主项目任务声明，支持 `{ [type]: handler }` 或 `{ [type]: { handler, errorHandler, cancelHandler, next } }` |
+| `task`                       | object        | 否   | `{}`             | 主项目任务声明，支持 `{ [type]: handler }` 或 `{ [type]: { handler, errorHandler, cancelHandler, next, schedule, query } }` |
+| `scheduleOnStart`            | boolean       | 否   | `true`           | 启动后按任务声明的 `schedule` 周期调用 `query` 创建任务；为 `false` 时可手动调用 `services.scheduleTick` |
+| `kvCache`                    | object        | 否   | `null`           | 周期任务回源缓存的 `@kne/fastify-kv-cache` 注册参数；已注册 `fastify.KVCache` 时忽略此参数直接复用，未注册且传入时由插件注册（全局唯一，其他插件可共用） |
 
 > **关键设计**：`dirs` 初始化逻辑 — 优先使用用户传入的 `dirs`，否则以 `dir` 为默认值；若 `dirs` 中不包含 `dir`，则将 `dir`
 > 插入 `dirs` 首位，保证向后兼容。
 
-> **关键设计**：按 `updatedAt` 心跳判定僵死 `running`（执行中 polling / heartbeat 会刷新）；活任务不会因 `startedAt` 过久被误杀。无心跳超过窗口后 **指数退避** 重入 `pending`：延迟 = `recoverRunningTaskAfter * 2^(retryCount-1)`（无时间封顶），计入 `retryCount`；超过 `recoverRunningMaxRetries` 则 `failed`（超时）。窗口与最大重试次数可在类型声明覆盖。脚本 `return false` 且未调用 `next()` 时落到 `waiting`。与任务实例字段 `timeout`（按 `startedAt` 总时长）相互独立。
+> **关键设计**：按 `updatedAt` 心跳判定僵死 `running`（执行中 polling / heartbeat 会刷新）；活任务不会因 `startedAt` 过久被误杀。无心跳超过窗口后 **指数退避** 重入 `pending`：延迟 = `recoverRunningTaskAfter * 2^(retryCount-1)`（无时间封顶），计入 `retryCount`；超过 `recoverRunningMaxRetries` 则 `failed`（超时）。窗口与最大重试次数可在类型声明覆盖。脚本 `return false` 且未调用 `next()` 时落到 `waiting`。每轮 runner 先做僵死回收再检查任务实例字段 `timeout`（按 `startedAt` 总时长）：心跳正常的任务超过 `timeout` 直接 `failed`；系统任务心跳中断（超过 3 个心跳周期未刷新 `updatedAt`）且未禁用回收时，不按 `timeout` 判失败，而是在同一轮僵死回收中立即按策略重试或 `failed`（不必等满 `recoverRunningTaskAfter`，避免超时后卡在 `running`）；心跳中断但未超过 `timeout` 的任务仍按窗口等待。回收只更新读取后未再刷新心跳的任务，避免与并发心跳竞争；任务最终成功时清空回收写入的 `error`。
 
 #### HTTP 接口
 
@@ -544,7 +547,7 @@ const signature = generateSignature({
 
 ##### GET `{prefix}/list`
 
-获取任务列表，需 `read` 权限。
+获取任务列表，需 `read` 权限。列表项不返回 `output` 与 `error`，需要时通过 `GET {prefix}/detail` 单独查询。
 
 | 参数名                       | 类型   | 必填 | 默认值 | 说明                                                             |
 | ---------------------------- | ------ | ---- | ------ | ---------------------------------------------------------------- |
@@ -569,6 +572,116 @@ const signature = generateSignature({
   "totalCount": 0
 }
 ```
+
+##### GET `{prefix}/detail`
+
+按任务 ID 查询单条任务的完整数据（包含列表不返回的 `output` 与 `error`），需 `read` 权限。
+
+| 参数名 | 类型   | 必填 | 说明   |
+| ------ | ------ | ---- | ------ |
+| id     | string | 是   | 任务ID |
+
+返回值为 Task 对象（字段见下方数据模型），任务不存在时报错「任务不存在」。
+
+##### GET `{prefix}/logs`
+
+分页查询某个任务的执行日志（独立的任务日志表 `{dbTableNamePrefix}{name}_log`），新的在前，需 `read` 权限。
+
+| 参数名      | 类型   | 必填 | 说明                 |
+| ----------- | ------ | ---- | -------------------- |
+| taskId      | string | 是   | 任务ID               |
+| perPage     | number | 否   | 每页条数，默认 100   |
+| currentPage | number | 否   | 页码，默认 1         |
+
+返回值：
+
+```json
+{
+  "pageData": [
+    { "id": "log-2", "taskId": "task-1", "message": "解析完成", "data": { "step": "parse" }, "createdAt": "2026-12-22T03:55:00.000Z" }
+  ],
+  "totalCount": 1
+}
+```
+
+> 3.1.0 起日志不再写入 `task.options.logs`；升级前写入 `options.logs` 的历史日志不迁移，接口只返回日志表中的记录。
+
+##### GET `{prefix}/schedules`
+
+获取周期计划列表，需 `read` 权限，默认按下次执行时间升序。数据来自周期计划表（每轮周期扫描同步，每个目标一行）；某任务类型还没有计划时显示任务声明自身一行。该接口不调用 `query`、不创建任务。
+
+参数（query，结构同 `GET {prefix}/list`，也支持 `filter[key]=value` 扁平写法）：
+
+| 参数                    | 类型    | 说明                                                       |
+| ----------------------- | ------- | ---------------------------------------------------------- |
+| filter.type             | string  | 任务类型                                                   |
+| filter.targetName       | string  | 目标名称，模糊匹配                                         |
+| filter.status           | string  | 状态：`running` / `paused` / `ended` / `stopped`           |
+| filter.lastRunStatus    | string  | 上次结果：`success` / `failed` / `none`（未执行过）        |
+| filter.nextRunAt        | object  | 下次执行时间区间 `{ startTime, endTime }`                  |
+| sort                    | object  | `{ 字段: 'ASC' \| 'DESC' }`，可排序 `nextRunAt`、`lastRunAt`、`endAt`；空值始终排最后 |
+
+| 字段       | 类型          | 说明                                                                     |
+| ---------- | ------------- | ------------------------------------------------------------------------ |
+| id         | string        | 行标识：任务类型，或 `类型\|目标类型\|目标ID`                            |
+| type       | string        | 任务类型                                                                 |
+| namespace  | string        | 任务命名空间                                                             |
+| taskName   | string        | 命名空间内的任务名                                                       |
+| name       | string / null | 目标名称                                                                 |
+| targetType | string / null | 目标类型；为 `null` 表示任务声明自身（整个任务类型）                     |
+| targetId   | string / null | 目标ID；为 `null` 表示任务声明自身（整个任务类型）                       |
+| schedule   | object        | 执行规则：`{ every, unit }` 或 `{ cron }`，可含 `timezone`、`sendAt`、`endAt` |
+| endAt      | string / null | 结束时间，`null` 表示无结束时间                                          |
+| status     | string        | `running` 运行中 / `paused` 已暂停 / `ended` 已结束 / `stopped` 当前进程定时器未启动 |
+| running    | boolean       | 当前进程是否已启动该周期任务的定时器                                     |
+| pauseScope | string / null | `target` 仅该目标被暂停；`type` 整个任务类型被暂停（需在任务声明那一行启动） |
+| pausedAt   | string / null | 暂停时间                                                                 |
+| endedAt    | string / null | 变为已结束的时间                                                         |
+| nextRunAt  | string / null | 下次执行时间；已暂停时为已生成、尚未执行的任务时间，没有则为 `null`；已结束、定时器未启动时为 `null` |
+| lastRun    | object / null | 最近一次执行 `{ taskId, status, completedAt }`                           |
+
+返回值：
+
+```json
+[
+  {
+    "id": "invite-notice|project|1",
+    "type": "invite-notice",
+    "namespace": "task",
+    "taskName": "invite-notice",
+    "name": "项目A",
+    "targetType": "project",
+    "targetId": "1",
+    "schedule": { "every": 3, "unit": "hour", "endAt": "2027-06-29T16:00:00.000Z" },
+    "endAt": "2027-06-29T16:00:00.000Z",
+    "status": "running",
+    "running": true,
+    "pauseScope": null,
+    "pausedAt": null,
+    "endedAt": null,
+    "nextRunAt": "2026-12-22T07:00:00.000Z",
+    "lastRun": { "taskId": "10", "status": "success", "completedAt": "2026-12-22T04:01:00.200Z" }
+  }
+]
+```
+
+##### POST `{prefix}/schedules/pause`
+
+暂停周期计划，需 `write` 权限。暂停后不再为该目标生成新的周期任务，**已生成的任务不受影响、照常执行**；不传目标时暂停整个任务类型。已结束的计划不能暂停，重复暂停不报错。
+
+| 参数名     | 类型   | 必填 | 说明                         |
+| ---------- | ------ | ---- | ---------------------------- |
+| type       | string | 是   | 任务类型                     |
+| targetType | string | 否   | 目标类型，不传表示整个任务类型 |
+| targetId   | string | 否   | 目标ID，不传表示整个任务类型   |
+
+返回 `{ type, targetType, targetId, status: 'paused' }`。
+
+##### POST `{prefix}/schedules/resume`
+
+启动已暂停的周期计划，需 `write` 权限，参数同暂停。恢复为运行中后立即为该目标扫描一次，补建下一次任务（已存在的任务不会重复创建）。已结束的计划不能启动。
+
+返回 `{ type, targetType, targetId, status: 'running', tick, error }`，`tick` 为扫描结果，扫描失败时写入 `error`、不抛出。
 
 ##### POST `{prefix}/complete`
 
@@ -648,14 +761,11 @@ const signature = generateSignature({
 | message   | string | 否   | 日志消息                                           |
 | signature | string | 否   | HMAC-SHA256 签名（当 `context.secret` 存在时必填） |
 
-返回更新后的 Task 实例：
+日志写入任务日志表（通过 `GET {prefix}/logs` 查询），返回该 Task 实例：
 
 ```json
 {
-  "id": "task-1",
-  "options": {
-    "logs": []
-  }
+  "id": "task-1"
 }
 ```
 
@@ -751,7 +861,7 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | `services.create({ userId, input, type, targetId, targetType, runnerType, delay, scriptName, priority, parentTaskId, maxRetries, timeout, context, options })` | 创建任务，返回 Task 实例                      |
 | `services.detail({ id })`                                                                                                                                      | 获取任务详情，返回 Task 实例                  |
-| `services.list({ filter, perPage, currentPage, sort })`                                                                                                        | 获取任务列表，返回 `{ pageData, totalCount }` |
+| `services.list({ filter, perPage, currentPage, sort }, { exclude })`                                                                                           | 获取任务列表，返回 `{ pageData, totalCount }`；`exclude` 为不返回的字段（`GET {prefix}/list` 传 `['output', 'error']`），不传返回全部字段 |
 | `services.complete({ id, userId, status, output, error })`                                                                                                     | 手动完成任务                                  |
 | `services.cancel({ id, targetId, targetType, type })`                                                                                                          | 取消任务，支持单个或批量                      |
 | `services.retry({ id, taskIds })`                                                                                                                              | 重试任务，仅允许 `failed`/`canceled` 状态     |
@@ -791,7 +901,8 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 | `services.processNext({ id, signature, result })`                                  | 处理等待回调的任务，需签名验证              |
 | `services.callback({ id, code, data, message, progress })`                         | 任务回调（内部调用，无需签名）              |
 | `services.callbackWithSignature({ id, code, data, message, progress, signature })` | 任务回调（外部调用，需签名验证）            |
-| `services.log({ id, taskId, data, message })`                                      | 记录日志（内部调用，无需签名），最多 100 条 |
+| `services.log({ id, taskId, data, message })`                                      | 记录日志到任务日志表（内部调用，无需签名），不限条数 |
+| `services.listLogs({ taskId, perPage, currentPage })`                              | 分页查询任务日志，新的在前，返回 `{ pageData, totalCount }` |
 | `services.logWithSignature({ id, taskId, data, message, signature })`              | 记录日志（外部调用，需签名验证）            |
 
 ##### 系统调度
@@ -803,6 +914,14 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 | `services.processSystemTask(task, opts)`                            | 执行系统任务；`opts.claimed` 为 `true` 时跳过重复置为 running       |
 | `services.resetAll({ staleOnly, before })`                          | 重置 running 任务为 pending；`staleOnly` 为 `true` 时只恢复陈旧任务 |
 | `services.append({ name, dir, dirs, scriptName, tasks, override })` | 运行时动态添加任务声明，返回 `{ dirs, tasks, skippedTasks }`        |
+| `services.scheduleTick({ type, tickAt, prevTickAt })`               | 执行一次周期节拍：调用声明的 `query`，为每个条目创建系统任务，同一节拍去重；返回 `{ type, tickAt, prevTickAt, total, created, skipped, failed }` |
+| `services.getScheduleData({ type })`                                 | 读取声明 `source` 的回源数据：命中且未超过 `sourceTtl` 时直接返回，否则回源并写缓存；未声明 `source` 返回 `undefined` |
+| `services.refreshSchedule({ type, targetType, targetId })`          | 业务数据变化后调用：回源刷新缓存，取消该目标（不传则全部）尚未到期的周期任务，立即执行一次节拍（传目标时只为该目标重建任务，`query` 也会收到 `targetType` / `targetId`）；运行期错误不抛出，写入返回值 `{ type, refreshed, canceled, tick, error }` 的 `error`，`type` 未配置 schedule/query 时抛出 |
+| `services.listSchedules({ filter, sort })`                         | 异步返回周期计划列表（参数与字段同 `GET {prefix}/schedules`），读取周期计划表，不调用 `query`、不创建任务 |
+| `services.pauseSchedule({ type, targetType, targetId, userId })`     | 暂停周期计划（同 `POST {prefix}/schedules/pause`），不影响已生成的任务 |
+| `services.resumeSchedule({ type, targetType, targetId })`            | 启动已暂停的周期计划并立即扫描补建（同 `POST {prefix}/schedules/resume`） |
+| `services.startSchedules()`                                         | 为所有声明了 `schedule` 的任务启动定时器，返回已启动的任务类型列表；`scheduleOnStart` 为 `true` 时在 `onReady` 自动调用；启动后通过 `append` 新增的周期任务会自动启动定时器 |
+| `services.stopSchedules()`                                          | 停止全部周期定时器，`onClose` 时自动调用                            |
 
 **services.append 参数：**
 
@@ -822,6 +941,10 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 | handler      | function       | 否   | -      | 任务成功后的处理函数                                          |
 | errorHandler | function       | 否   | -      | 当前任务类型自己的错误处理函数                                |
 | next         | string / array | 否   | -      | 成功后创建的下一任务；数组模式从 `output.next` 中选择下一任务 |
+| schedule     | object         | 否   | -      | 周期规则，见「周期任务（schedule + query）」；必须与 `query` 同时配置 |
+| query        | function       | 否   | -      | 每个节拍调用的业务查询，返回要创建任务的条目数组              |
+| source       | function       | 否   | -      | 回源查询 `({ fastify, type }) => data`，结果由插件缓存并作为 `query` 的 `data` 传入；需同时配置 `schedule` |
+| sourceTtl    | number         | 否   | `3600` | 回源缓存有效期（秒），过期后下一次读取自动回源；首次、缓存被清或调用 `refreshSchedule` 时也会回源；`0` 表示每次读取都回源。需同时配置 `source` |
 
 > **关键设计**：`append.scriptName` 只影响本次 append 注册的任务。未传时固定使用 `index.js`，不会使用主项目注册 task 时的
 > `options.scriptName`。
@@ -882,7 +1005,7 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 | pollCount       | number          | 轮询次数，默认 0                                                                                |
 | progress        | number          | 任务进度 (0-100)，默认 0                                                                        |
 | msg             | string          | 任务消息                                                                                        |
-| options         | object          | 任务扩展选项（含 `logs` 日志数组）                                                              |
+| options         | object          | 任务扩展选项（周期任务含 `schedule` / `scheduleKey` / `scheduledAt`；日志见 Log 表）            |
 
 **关联关系：**
 
@@ -906,6 +1029,40 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 | `parent_task_id`               |
 | `priority`                     |
 
+##### Log
+
+任务执行日志，表名 `{dbTableNamePrefix}{name}_log`（默认 `t_task_log`），由 `services.log` / `POST {prefix}/log` / 回调写入。
+
+| 字段      | 类型   | 说明                 |
+| --------- | ------ | -------------------- |
+| id        | string | 日志ID               |
+| taskId    | string | 所属任务ID           |
+| message   | text   | 日志消息             |
+| data      | object | 日志数据             |
+| createdAt | Date   | 记录时间             |
+
+索引：`task_id, created_at`
+
+##### SchedulePlan
+
+周期计划，表名 `{dbTableNamePrefix}{name}_schedule_plan`（默认 `t_task_schedule_plan`）。每个任务类型下每个目标一行，由周期扫描同步，暂停 / 启动也写这张表。
+
+| 字段         | 类型   | 说明                                                         |
+| ------------ | ------ | ------------------------------------------------------------ |
+| type         | string | 任务类型                                                     |
+| targetType   | string | 目标类型；为空表示任务声明自身（整个任务类型）               |
+| targetId     | string | 目标ID；为空表示任务声明自身（整个任务类型）                 |
+| name         | string | 目标名称                                                     |
+| schedule     | object | 执行规则                                                     |
+| endAt        | Date   | 结束时间，取条目的 `endAt`，没有时取 `schedule.endAt`         |
+| nextRunAt    | Date   | 最近一次扫描得到的下次执行时间                               |
+| status       | enum   | `running` / `paused` / `ended`                               |
+| pausedAt     | Date   | 暂停时间                                                     |
+| pausedUserId | string | 暂停操作人                                                   |
+| endedAt      | Date   | 变为已结束的时间                                             |
+
+索引：`type, target_type, target_id`；`type, status`
+
 #### 机制说明
 
 ##### 任务声明与命名空间
@@ -921,6 +1078,86 @@ SSE 实时推送任务统计数据，需 `statistics` 权限。
 `append` 注册的任务可以没有 `handler`，只要存在对应执行脚本即可执行。主项目原有的 `{ [type]: handler }` 写法仍然兼容。
 
 > **关键设计**：插件内的裸任务名只在当前插件命名空间内解析；跨插件访问必须使用 `包名.任务名`。插件任务不允许访问主项目任务。
+
+##### 周期任务（schedule + query）
+
+任务声明可以配置 `schedule` 与 `query`：插件启动后按 `schedule` 计算节拍，每个节拍调用一次业务提供的 `query`，为返回的每个条目创建一条普通系统任务。周期规则只写在任务声明里，任务记录本身不再重复执行。
+
+声明 `source` 后，插件负责回源数据的缓存：首次节拍（或缓存被清空后）调用 `source` 回源并写缓存，之后的节拍直接把缓存作为 `data` 传给 `query`。业务数据变化时调用 `services.refreshSchedule` 即可回源并按新数据立即重建任务。缓存使用全局唯一的 `fastify.KVCache`（`@kne/fastify-kv-cache`，多实例共享，key 为 `fastify-task:{options.name}:schedule:{type}`）：宿主已注册时直接复用；未注册但传入 `kvCache` 参数时由本插件注册；两者都没有时使用进程内存，并在启动时打印警告；缓存值经过 JSON 序列化，`Date` 会变成 ISO 字符串。
+
+> **注意**：业务项目一般应在注册本插件之前注册 `@kne/fastify-kv-cache`，本插件会直接复用，避免重复注册。进程内存缓存只适用于单实例部署。多实例部署必须注册共享的 `fastify.KVCache`，否则某个实例 `refreshSchedule` 后，其他实例仍按旧数据扫描，会按旧规则创建任务。业务数据存在绕过 `refreshSchedule` 的修改入口时，缓存默认 `sourceTtl` 3600 秒后自动回源兜底，可按需调小。
+
+```js
+fastify.register(require('@kne/fastify-task'), {
+  task: {
+    'invite-notice': {
+      handler: async ({ result }) => {},
+      schedule: { every: 5, unit: 'minute' },
+      source: () => fastify.models.project.findAll({ where: { status: 'open' }, raw: true }),
+      query: async ({ tickAt, data: projects }) =>
+        projects.map(project => ({ targetType: 'project', targetId: project.id, name: project.name, runAt: nextRunAt(project, tickAt) }))
+    }
+  }
+});
+
+// 项目修改后：回源刷新缓存，取消该项目未执行的周期任务，并立即按新数据创建
+await fastify.task.services.refreshSchedule({ type: 'invite-notice', targetType: 'project', targetId: project.id });
+```
+
+不使用 `source` 时，`query` 可以每次自行查询：
+
+```js
+fastify.register(require('@kne/fastify-task'), {
+  task: {
+    'invite-notice': {
+      handler: async ({ result }) => {},
+      schedule: { every: 5, unit: 'minute' },
+      query: async ({ tickAt, prevTickAt }) => {
+        const projects = await findDueProjects({ from: prevTickAt, to: tickAt });
+        return projects.map(project => ({
+          targetType: 'project',
+          targetId: project.id,
+          name: project.name,
+          input: { projectId: project.id },
+          schedule: { every: 2, unit: 'day', endAt: project.endTime }
+        }));
+      }
+    }
+  }
+});
+```
+
+**schedule：**
+
+| 属性名   | 类型   | 必填 | 说明                                                                                     |
+| -------- | ------ | ---- | ---------------------------------------------------------------------------------------- |
+| every    | number | 否   | 间隔数量，正整数；与 `unit` 一起使用                                                     |
+| unit     | string | 否   | 间隔单位：`minute` / `hour` / `day` / `week` / `month` / `quarter` / `year`             |
+| anchorAt | string | 否   | 间隔对齐的起点，默认为时区内 `1970-01-01 00:00`；按周对齐到某个星期几时需要设置。不带 `Z` / `±HH:mm` 偏移的字符串按 `timezone` 解析，带偏移按绝对时间；未设 `timezone` 时按宿主时区 |
+| cron     | string | 否   | Cron 表达式，与 `every` / `unit` / `anchorAt` 互斥                                       |
+| timezone | string | 否   | 计算节拍使用的 IANA 时区，如 `Asia/Shanghai`                                             |
+
+按月、季度、年间隔遇到月末时取当月最后一天，例如从 1 月 31 日起每月一次会落在 2 月 28 日、3 月 31 日。
+
+**周期计划与暂停：** 每轮节拍先按 `query` 结果同步周期计划表（`refreshSchedule` 指定目标时只同步该目标）：返回的目标创建或更新计划（名称、规则、结束时间、下次执行）；过了结束时间的标为已结束；本轮没有返回的目标（如项目结束、关闭或关掉提醒）也标为已结束，仍保留在列表里；任务声明自身那一行不会被标为已结束。已暂停或已结束的计划不再生成新任务（节拍结果分别计入 `paused`、`ended`），已生成的任务照常执行；暂停期间仍同步规则等数据，过了结束时间同样变为已结束。
+
+**query 参数与返回值：**
+
+`query({ fastify, type, tickAt, prevTickAt, schedule, data, targetType, targetId })` 中 `tickAt` 为本次节拍时间，`prevTickAt` 为上一节拍时间，业务可以只查询这段时间内到期的数据；`data` 为 `source` 的缓存数据（未声明 `source` 时为 `undefined`）；`targetType` / `targetId` 仅在 `refreshSchedule` 指定目标时传入，此时返回的其他目标条目会被忽略。返回数组的每个条目：
+
+| 属性名     | 类型   | 必填 | 说明                                                                 |
+| ---------- | ------ | ---- | -------------------------------------------------------------------- |
+| targetType | string | 是   | 任务目标对象类型                                                     |
+| targetId   | string | 是   | 任务目标对象ID                                                       |
+| name       | string | 否   | 写入 `input.name`，用于任务列表标题                                  |
+| runAt      | string / Date | 否 | 任务执行时间；不传则立即执行。传入时可在节拍前预建下一次执行的任务，任务列表中提前可见 |
+| input      | object | 否   | 任务输入                                                             |
+| schedule   | object | 否   | 写入 `options.schedule` 与周期计划供展示，未传时使用声明的 `schedule` |
+| endAt      | string / Date | 否 | 结束时间，写入周期计划；不传时取 `schedule.endAt`，过了结束时间计划变为已结束、不再生成任务 |
+| options    | object | 否   | 额外写入任务 `options`                                               |
+| scriptName / userId / priority / maxRetries / timeout | - | 否 | 同 `services.create` |
+
+> **关键设计**：创建的任务写入 `options.scheduleKey = type|targetType|targetId|执行时间`（有 `runAt` 时为 `runAt`，否则为节拍时间）与 `options.scheduledAt`，同一时间同一目标只创建一次（按 `options.scheduleKey` 在数据库侧精确匹配，不受传入的 `prevTickAt` 影响），可安全重复调用 `scheduleTick`；已取消的任务不参与去重，`refreshSchedule` 正是先取消尚未到期的周期任务（`options.scheduleKey` 存在、`startTime` 晚于当前时间的 `pending` 任务；已到期等待执行的任务照常执行，手动创建的任务不受影响）再立即节拍重建，取消时会触发任务声明的 `cancelHandler`。`refreshSchedule` 回源失败时清除缓存并直接返回，不取消任何任务，下一次节拍会再次回源。同一进程内同一类型的 `scheduleTick` 与 `refreshSchedule` 串行执行，不会因并发建出重复任务。服务重启期间错过的节拍不会补跑；定时器在本次节拍执行完后再计算下一节拍。单个条目创建失败只记日志并计入 `failed`，`query` 抛错时本次节拍跳过、定时器继续。多实例部署时每个实例都会执行节拍，去重依赖查询已有任务，跨实例并发写入存在极小窗口，需要严格单发时请只在一个实例开启 `scheduleOnStart`。
 
 ##### 成功与错误处理
 

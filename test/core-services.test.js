@@ -496,6 +496,146 @@ describe('@kne/fastify-task - core services', function () {
       const updated = await fastify.task.services.detail({ id: staleTask.id });
       expect(updated.status).to.equal('failed');
     });
+
+    const createRunningSystemTask = async ({ targetId, startedAgo, updatedAgo }) => {
+      const task = await fastify.task.services.create({ type: 'test-type', targetId, targetType: 'document', runnerType: 'system' });
+      await task.update({ status: 'running', startedAt: new Date(Date.now() - startedAgo), updatedAt: new Date(Date.now() - updatedAgo) });
+      return task;
+    };
+
+    it('should recover stale running task with retry in runner before task timeout fails it', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 30 * 60 * 1000, recoverRunningMaxRetries: 3, limit: 10 });
+      await fastify.ready();
+      const task = await createRunningSystemTask({ targetId: 'target-recover-first', startedAgo: 90 * 60 * 1000, updatedAgo: 90 * 60 * 1000 });
+
+      await fastify.task.services.runner();
+
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('pending');
+      expect(updated.retryCount).to.equal(1);
+      expect(String(updated.error)).to.include('无心跳');
+    });
+
+    it('should recover timed-out heartbeat-lost system task before recoverRunningTaskAfter elapses', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 60 * 1000, recoverRunningMaxRetries: 3, limit: 10 });
+      await fastify.ready();
+      const task = await createRunningSystemTask({ targetId: 'target-heartbeat-lost', startedAgo: 70 * 60 * 1000, updatedAgo: 10 * 60 * 1000 });
+
+      await fastify.task.services.runner();
+
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('pending');
+      expect(updated.retryCount).to.equal(1);
+      expect(String(updated.error)).to.include('无心跳');
+    });
+
+    it('should fail timed-out heartbeat-lost system task when recover retries are exhausted', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 60 * 1000, limit: 10 });
+      await fastify.ready();
+      const task = await createRunningSystemTask({ targetId: 'target-heartbeat-lost-fail', startedAgo: 70 * 60 * 1000, updatedAgo: 60 * 1000 });
+
+      await fastify.task.services.runner();
+
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('failed');
+      expect(String(updated.error)).to.include('超时');
+    });
+
+    it('should keep heartbeat-lost system task running before task timeout and recover window', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 60 * 1000, recoverRunningMaxRetries: 3, limit: 10 });
+      await fastify.ready();
+      const task = await createRunningSystemTask({ targetId: 'target-heartbeat-lost-early', startedAgo: 10 * 60 * 1000, updatedAgo: 5 * 60 * 1000 });
+
+      await fastify.task.services.runner();
+
+      expect((await fastify.task.services.detail({ id: task.id })).status).to.equal('running');
+    });
+
+    it('should still fail task with live heartbeat after task timeout', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 60 * 1000, recoverRunningMaxRetries: 3, limit: 10 });
+      await fastify.ready();
+      const task = await createRunningSystemTask({ targetId: 'target-live-timeout', startedAgo: 70 * 60 * 1000, updatedAgo: 0 });
+
+      await fastify.task.services.runner();
+
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('failed');
+      expect(String(updated.error)).to.include('超过设定的');
+    });
+
+    it('should disable stale recovery when recoverRunningTaskAfter is 0 and keep task timeout effective', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 0, recoverRunningMaxRetries: 3, limit: 10 });
+      await fastify.ready();
+      const staleTask = await createRunningSystemTask({ targetId: 'target-disabled', startedAgo: 30 * 60 * 1000, updatedAgo: 30 * 60 * 1000 });
+      const timeoutTask = await createRunningSystemTask({ targetId: 'target-disabled-timeout', startedAgo: 70 * 60 * 1000, updatedAgo: 70 * 60 * 1000 });
+
+      expect(await fastify.task.services.resetAll({ staleOnly: true })).to.equal(0);
+      await fastify.task.services.runner();
+
+      expect((await fastify.task.services.detail({ id: staleTask.id })).status).to.equal('running');
+      const timeoutUpdated = await fastify.task.services.detail({ id: timeoutTask.id });
+      expect(timeoutUpdated.status).to.equal('failed');
+      expect(String(timeoutUpdated.error)).to.include('超过设定的');
+    });
+
+    it('should not recover task whose heartbeat refreshed after candidates were read', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 1000, recoverRunningMaxRetries: 3 });
+      await fastify.ready();
+      const task = await createRunningSystemTask({ targetId: 'target-heartbeat-race', startedAgo: 5 * 60 * 1000, updatedAgo: 5 * 60 * 1000 });
+      const model = fastify.task.models.task;
+      const findAll = model.findAll;
+      model.findAll = async function (...args) {
+        const rows = (await findAll.apply(this, args)).map(row => ({ ...row }));
+        model.findAll = findAll;
+        const row = await model.findByPk(task.id);
+        row.set('updatedAt', new Date());
+        row.changed('updatedAt', true);
+        await row.save();
+        return rows;
+      };
+
+      try {
+        expect(await fastify.task.services.resetAll({ staleOnly: true })).to.equal(0);
+      } finally {
+        model.findAll = findAll;
+      }
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('running');
+      expect(updated.retryCount || 0).to.equal(0);
+    });
+
+    it('should clear recovery error when task finally succeeds', async () => {
+      fastify = await createFastify();
+      await fastify.ready();
+      const task = await fastify.task.services.create({ type: 'test-type', targetId: 'target-clear-error', targetType: 'document' });
+      await task.update({ status: 'running', startedAt: new Date(), error: '任务超时：无心跳已超过 60000ms' });
+
+      await fastify.task.services.complete({ id: task.id, status: 'success', output: { ok: true } });
+
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('success');
+      expect(updated.error).to.equal(null);
+    });
+
+    it('should apply recover policy declared on task appended under a namespace', async () => {
+      fastify = await createFastify({ recoverRunningTaskAfter: 60 * 60 * 1000 });
+      await fastify.ready();
+      await fastify.task.services.append({
+        name: 'ext',
+        tasks: {
+          'recover-job': { handler: async ({ result }) => result, recoverRunningTaskAfter: 60 * 1000, recoverRunningMaxRetries: 2 }
+        }
+      });
+      const task = await fastify.task.services.create({ type: 'ext.recover-job', targetId: 'target-ns', targetType: 'document' });
+      const staleAt = new Date(Date.now() - 5 * 60 * 1000);
+      await task.update({ status: 'running', startedAt: staleAt, updatedAt: staleAt });
+
+      expect(await fastify.task.services.resetAll({ staleOnly: true })).to.equal(1);
+      const updated = await fastify.task.services.detail({ id: task.id });
+      expect(updated.status).to.equal('pending');
+      expect(updated.retryCount).to.equal(1);
+      expect(String(updated.error)).to.include('1/2');
+    });
   });
 
   describe('服务功能测试 - return false 进入 waiting', () => {
@@ -537,8 +677,8 @@ describe('@kne/fastify-task - core services', function () {
       });
 
       const task = await fastify.task.services.detail({ id: created.id });
-      expect(task.options.logs).to.exist;
-      expect(task.options.logs[0].message).to.equal('Test log message');
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData).to.exist;
+      expect((await fastify.task.services.listLogs({ taskId: task.id })).pageData[0].message).to.equal('Test log message');
     });
   });
 

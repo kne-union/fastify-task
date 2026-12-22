@@ -1,5 +1,6 @@
 const fp = require('fastify-plugin');
 const getTaskServiceContext = require('../helpers/task-service-context');
+const { normalizeListQuery, normalizeSortDirection } = require('../helpers/list-query');
 
 module.exports = fp(async (fastify, options) => {
   const context = getTaskServiceContext(fastify, options);
@@ -149,34 +150,6 @@ module.exports = fp(async (fastify, options) => {
     }
   };
 
-  const normalizeListQuery = (query = {}) => {
-    const normalized = Object.assign({}, query);
-
-    Object.entries(query || {}).forEach(([rawKey, value]) => {
-      const match = rawKey.match(/^(filter|sort)\[([^\]]+)\](?:\[([^\]]+)\])?$/);
-      if (!match) {
-        return;
-      }
-
-      const [, root, key, childKey] = match;
-      if (!normalized[root] || typeof normalized[root] !== 'object' || Array.isArray(normalized[root])) {
-        normalized[root] = {};
-      }
-
-      if (childKey) {
-        if (!normalized[root][key] || typeof normalized[root][key] !== 'object' || Array.isArray(normalized[root][key])) {
-          normalized[root][key] = {};
-        }
-        normalized[root][key][childKey] = value;
-      } else {
-        normalized[root][key] = value;
-      }
-      delete normalized[rawKey];
-    });
-
-    return normalized;
-  };
-
   const quoteIdentifier = identifier => `"${String(identifier).replaceAll('"', '""')}"`;
 
   const getJsonTextExpression = fieldPath => {
@@ -217,7 +190,8 @@ module.exports = fp(async (fastify, options) => {
     whereQuery[fieldPath] = fallbackCondition;
   };
 
-  const list = async query => {
+  /** exclude：不返回的字段，如列表接口不返回 output / error，需要时通过 detail 单独查询 */
+  const list = async (query, { exclude = [] } = {}) => {
     const { filter, perPage = 20, currentPage = 1, sort } = normalizeListQuery(query);
     const whereQuery = {};
 
@@ -246,16 +220,13 @@ module.exports = fp(async (fastify, options) => {
         if (!SORTABLE_FIELDS.has(key)) {
           throw new Error(`不支持的排序字段:${key}`);
         }
-        const normalizedDirection = String(direction || '').toUpperCase();
-        if (!['ASC', 'DESC'].includes(normalizedDirection)) {
-          throw new Error(`不支持的排序方向:${direction}`);
-        }
-        return [key, normalizedDirection];
+        return [key, normalizeSortDirection(direction)];
       });
     }
 
     const { rows, count } = await models.task.findAndCountAll({
       where: Object.assign({}, whereQuery),
+      attributes: exclude.length > 0 ? { exclude } : undefined,
       offset: perPage * (currentPage - 1),
       limit: perPage,
       order: order

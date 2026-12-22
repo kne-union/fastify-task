@@ -1,8 +1,10 @@
 const fp = require('fastify-plugin');
-const { any, success, empty, TASK_STATUS, RUNNER_TYPE, task, taskList } = require('../schema/response');
+const { any, success, empty, TASK_STATUS, RUNNER_TYPE, task, taskList, scheduleList, scheduleActionResult, taskLogList } = require('../schema/response');
 
 const TAG = '任务-任务管理';
 const CALLBACK_TAG = '任务-外部回调';
+// 列表不返回结果与错误，点击查看时通过 detail 单独查询
+const LIST_EXCLUDED_FIELDS = ['output', 'error'];
 const SIGNATURE_HINT = '任务 context.secret 存在时校验 HMAC-SHA256 签名（密钥为 secret，内容为 `${id}|${JSON 数据}`），不通过报错；未设置 secret 时不校验';
 const timeRange = name => ({
   type: 'object',
@@ -108,7 +110,7 @@ module.exports = fp(async (fastify, options) => {
       schema: {
         tags: [TAG],
         summary: '获取任务列表',
-        description: '分页查询任务，默认按创建时间倒序；filter / sort 也支持 filter[key]=value 形式的扁平 query 参数',
+        description: '分页查询任务，默认按创建时间倒序；不返回 output 与 error（通过 GET {prefix}/detail 单独查询）；filter / sort 也支持 filter[key]=value 形式的扁平 query 参数',
         query: {
           type: 'object',
           properties: {
@@ -165,7 +167,144 @@ module.exports = fp(async (fastify, options) => {
       }
     },
     async request => {
-      return services.list(request.query);
+      return services.list(request.query, { exclude: LIST_EXCLUDED_FIELDS });
+    }
+  );
+
+  fastify.get(
+    `${options.prefix}/detail`,
+    {
+      onRequest: options.getAuthenticate('read'),
+      schema: {
+        tags: [TAG],
+        summary: '获取任务详情',
+        description: '按任务 ID 查询单条任务的完整数据，包含列表接口不返回的 output 与 error',
+        query: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '任务ID' }
+          },
+          required: ['id']
+        },
+        response: success('任务详情', task)
+      }
+    },
+    async request => {
+      return services.detail({ id: request.query.id });
+    }
+  );
+
+  fastify.get(
+    `${options.prefix}/logs`,
+    {
+      onRequest: options.getAuthenticate('read'),
+      schema: {
+        tags: [TAG],
+        summary: '获取任务日志',
+        description: '分页查询某个任务的执行日志（任务日志表），新的在前',
+        query: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string', description: '任务ID' },
+            perPage: { type: 'number', default: 100, description: '每页条数' },
+            currentPage: { type: 'number', default: 1, description: '页码，从 1 开始' }
+          },
+          required: ['taskId']
+        },
+        response: success('任务日志分页结果', taskLogList)
+      }
+    },
+    async request => {
+      return services.listLogs(request.query);
+    }
+  );
+
+  fastify.get(
+    `${options.prefix}/schedules`,
+    {
+      onRequest: options.getAuthenticate('read'),
+      schema: {
+        tags: [TAG],
+        summary: '获取周期计划列表',
+        description:
+          '列出周期计划表（每轮周期扫描同步，每个目标一行；某类型还没有计划时显示任务声明自身一行），包含执行规则、结束时间、状态、下次执行时间与最近一次执行结果。默认按下次执行时间升序；filter / sort 也支持 filter[key]=value 形式的扁平 query 参数',
+        query: {
+          type: 'object',
+          properties: {
+            filter: {
+              type: 'object',
+              description: '筛选条件',
+              properties: {
+                type: { type: 'string', description: '任务类型' },
+                targetName: { type: 'string', description: '目标名称，模糊匹配' },
+                status: { type: 'string', enum: ['running', 'paused', 'ended', 'stopped'], description: '状态：running 运行中 / paused 已暂停 / ended 已结束 / stopped 定时器未启动' },
+                lastRunStatus: { type: 'string', enum: ['success', 'failed', 'none'], description: '上次结果：success 成功 / failed 失败 / none 未执行过' },
+                nextRunAt: timeRange('nextRunAt')
+              }
+            },
+            sort: {
+              type: 'object',
+              description: "排序，键为字段名、值为 ASC / DESC，如 { lastRunAt: 'DESC' }；可排序字段：nextRunAt、lastRunAt、endAt，空值始终排在最后，其他字段报错"
+            }
+          }
+        },
+        response: success('周期计划列表', scheduleList)
+      }
+    },
+    async request => {
+      return services.listSchedules(request.query);
+    }
+  );
+
+  fastify.post(
+    `${options.prefix}/schedules/pause`,
+    {
+      onRequest: options.getAuthenticate('write'),
+      schema: {
+        'x-mcp-deny': true,
+        tags: [TAG],
+        summary: '暂停周期计划',
+        description: '暂停后不再为该目标（不传目标时为整个任务类型）生成新的周期任务；已生成的任务不受影响，照常执行；已结束的计划不能暂停，重复暂停不报错',
+        body: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: '任务类型' },
+            targetType: { type: 'string', description: '目标类型，不传表示整个任务类型' },
+            targetId: { type: 'string', description: '目标ID，不传表示整个任务类型' }
+          },
+          required: ['type']
+        },
+        response: success('操作后的周期计划', scheduleActionResult)
+      }
+    },
+    async request => {
+      return services.pauseSchedule(Object.assign({}, request.body, { userId: request.userInfo?.id }));
+    }
+  );
+
+  fastify.post(
+    `${options.prefix}/schedules/resume`,
+    {
+      onRequest: options.getAuthenticate('write'),
+      schema: {
+        'x-mcp-deny': true,
+        tags: [TAG],
+        summary: '启动周期计划',
+        description: '恢复已暂停的周期计划为运行中，并立即为该目标扫描一次补建下一次任务（已存在的任务不会重复创建）；已结束的计划不能启动',
+        body: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', description: '任务类型' },
+            targetType: { type: 'string', description: '目标类型，不传表示整个任务类型' },
+            targetId: { type: 'string', description: '目标ID，不传表示整个任务类型' }
+          },
+          required: ['type']
+        },
+        response: success('操作后的周期计划', scheduleActionResult)
+      }
+    },
+    async request => {
+      return services.resumeSchedule(request.body);
     }
   );
 
@@ -328,7 +467,7 @@ module.exports = fp(async (fastify, options) => {
         'x-mcp-deny': true,
         tags: [CALLBACK_TAG],
         summary: '记录任务日志',
-        description: `外部服务为任务追加一条日志，保存在任务 options.logs（新的在前，最多 100 条）；${SIGNATURE_HINT}。该接口不鉴权`,
+        description: `外部服务为任务追加一条日志，保存在任务日志表（通过 GET {prefix}/logs 查询）；${SIGNATURE_HINT}。该接口不鉴权`,
         body: {
           type: 'object',
           properties: {

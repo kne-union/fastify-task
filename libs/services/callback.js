@@ -3,6 +3,7 @@ const getTaskServiceContext = require('../helpers/task-service-context');
 
 module.exports = fp(async (fastify, options) => {
   const context = getTaskServiceContext(fastify, options);
+  const { models } = context;
 
   const processNext = async ({ id, signature, result: resultStr }) => {
     const task = await context.detail({ id });
@@ -31,28 +32,29 @@ module.exports = fp(async (fastify, options) => {
     }
   };
 
+  /** 任务执行日志写入独立的日志表（不再写 task.options.logs） */
   const log = async ({ id, taskId, data, message = '' }) => {
     const targetId = id || taskId;
     const task = await context.detail({ id: targetId });
-
-    const currentOptions = task.options || {};
-    const logs = (currentOptions.logs || []).slice(0);
-    logs.splice(0, 0, {
-      data,
-      message,
-      time: new Date()
-    });
-    if (logs.length > 100) {
-      logs.splice(0, logs.length - 100);
-    }
-    await task.update({
-      options: {
-        ...currentOptions,
-        logs
-      }
-    });
-
+    await models.log.create({ taskId: task.id, message, data: data === undefined ? null : data });
     return task;
+  };
+
+  /** 查询任务日志，新的在前 */
+  const listLogs = async ({ taskId, perPage = 100, currentPage = 1 } = {}) => {
+    if (taskId == null || taskId === '') {
+      throw new Error('taskId 不能为空');
+    }
+    const { rows, count } = await models.log.findAndCountAll({
+      where: { taskId },
+      order: [
+        ['createdAt', 'DESC'],
+        ['id', 'DESC']
+      ],
+      offset: perPage * (currentPage - 1),
+      limit: perPage
+    });
+    return { pageData: rows, totalCount: count };
   };
 
   const logWithSignature = async ({ id, taskId, data, message = '', signature }) => {
@@ -136,6 +138,7 @@ module.exports = fp(async (fastify, options) => {
 
   Object.assign(fastify[options.name].services, {
     log,
+    listLogs,
     logWithSignature,
     callback,
     callbackWithSignature,

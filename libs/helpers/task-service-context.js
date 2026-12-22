@@ -1,11 +1,13 @@
 const path = require('node:path');
 const fs = require('fs-extra');
 const crypto = require('node:crypto');
+const { normalizeSchedule } = require('./schedule');
 
 const CONTEXT_KEY = Symbol.for('@kne/fastify-task.serviceContext');
 const TERMINAL_STATUSES = ['success', 'failed', 'canceled'];
 const ACTIVE_STATUSES = ['pending', 'running', 'waiting'];
 const SCRIPT_NAME_REG = /^[A-Za-z0-9_-]+$/;
+const DEFAULT_SOURCE_TTL = 3600;
 
 const createContext = (fastify, options) => {
   const { models } = fastify[options.name];
@@ -116,7 +118,7 @@ const createContext = (fastify, options) => {
       return { handler: config };
     }
     if (config && typeof config === 'object' && !Array.isArray(config)) {
-      const { handler, errorHandler, cancelHandler, next, recoverRunningTaskAfter, recoverRunningMaxRetries } = config;
+      const { handler, errorHandler, cancelHandler, next, recoverRunningTaskAfter, recoverRunningMaxRetries, schedule, query, source, sourceTtl } = config;
       if (handler != null && typeof handler !== 'function') {
         throw new Error(`任务 ${taskName} 的 handler 必须是一个函数`);
       }
@@ -128,13 +130,30 @@ const createContext = (fastify, options) => {
       }
       assertNonNegativeInteger(taskName, 'recoverRunningTaskAfter', recoverRunningTaskAfter);
       assertNonNegativeInteger(taskName, 'recoverRunningMaxRetries', recoverRunningMaxRetries);
+      if (schedule != null && typeof query !== 'function') {
+        throw new Error(`任务 ${taskName} 配置了 schedule 时 query 必须是一个函数`);
+      }
+      if (query != null && schedule == null) {
+        throw new Error(`任务 ${taskName} 配置了 query 时必须同时配置 schedule`);
+      }
+      if (source != null && (typeof source !== 'function' || schedule == null)) {
+        throw new Error(`任务 ${taskName} 的 source 必须是函数且需同时配置 schedule`);
+      }
+      assertNonNegativeInteger(taskName, 'sourceTtl', sourceTtl);
+      if (sourceTtl != null && source == null) {
+        throw new Error(`任务 ${taskName} 配置了 sourceTtl 时必须同时配置 source`);
+      }
       return {
         handler,
         errorHandler,
         cancelHandler,
         next,
         recoverRunningTaskAfter,
-        recoverRunningMaxRetries
+        recoverRunningMaxRetries,
+        schedule: schedule == null ? null : normalizeSchedule(schedule, `任务 ${taskName} 的 schedule`),
+        query,
+        source,
+        sourceTtl: source == null ? sourceTtl : (sourceTtl ?? DEFAULT_SOURCE_TTL)
       };
     }
     throw new Error(`任务 ${taskName} 的 handler 必须是一个函数`);
@@ -158,7 +177,11 @@ const createContext = (fastify, options) => {
       cancelHandler: normalizedConfig.cancelHandler,
       next: normalizedConfig.next,
       recoverRunningTaskAfter: normalizedConfig.recoverRunningTaskAfter,
-      recoverRunningMaxRetries: normalizedConfig.recoverRunningMaxRetries
+      recoverRunningMaxRetries: normalizedConfig.recoverRunningMaxRetries,
+      schedule: normalizedConfig.schedule || null,
+      query: normalizedConfig.query,
+      source: normalizedConfig.source,
+      sourceTtl: normalizedConfig.sourceTtl
     };
     options.taskRegistry[registryKey] = declaration;
     if (syncLegacyTask && declaration.handler) {
@@ -327,14 +350,14 @@ const createContext = (fastify, options) => {
 
   const isTerminalStatus = status => TERMINAL_STATUSES.includes(status);
 
-  const updateTaskByStatus = async ({ task, allowedStatuses = ACTIVE_STATUSES, updateData }) => {
+  const updateTaskByStatus = async ({ task, allowedStatuses = ACTIVE_STATUSES, where = {}, updateData }) => {
     const [affectedCount] = await models.task.update(updateData, {
-      where: {
+      where: Object.assign({}, where, {
         id: task.id,
         status: {
           [Op.in]: allowedStatuses
         }
-      }
+      })
     });
     if (affectedCount !== 1) {
       if (task.reload && typeof task.reload === 'function') {
@@ -386,10 +409,11 @@ const createContext = (fastify, options) => {
     }
   };
 
-  const failTask = async ({ task, error, updateData = {}, collect = true, allowedStatuses = ACTIVE_STATUSES }) => {
+  const failTask = async ({ task, error, updateData = {}, collect = true, allowedStatuses = ACTIVE_STATUSES, where }) => {
     const transitioned = await updateTaskByStatus({
       task,
       allowedStatuses,
+      where,
       updateData: Object.assign({}, updateData, {
         status: 'failed',
         error: normalizeError(error),
@@ -578,7 +602,7 @@ const createContext = (fastify, options) => {
     const declaration = getTaskDeclaration(task.type);
     const transitioned = await updateTaskByStatus({
       task,
-      updateData: Object.assign({}, updateData, {
+      updateData: Object.assign({ error: null }, updateData, {
         status: 'success',
         output,
         progress: 100,

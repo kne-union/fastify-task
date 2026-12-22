@@ -131,3 +131,6 @@ pnpm-lock.yaml
 package-lock.json
 prompts
 graphify-out
+
+# fastify-statistics 测试生成的 WAL 数据
+data/

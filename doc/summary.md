@@ -1,7 +1,7 @@
 `@kne/fastify-task` 是一个 Fastify 插件，用于任务编排、执行状态追踪、结果回调、日志记录和统计分析。插件支持 **system 自动执行
 ** 与 **manual 手动完成** 两种模式，适合处理导出、同步、通知、外部异步回调等后台任务场景。
 
-> **MCP**：除任务列表查询（`GET …/list`）与重试（`POST …/retry`）外，其余 HTTP 接口 schema 带 `'x-mcp-deny': true`，配合 `@kne/fastify-mcp` 不进入 MCP catalog / allowlist。
+> **MCP**：查询接口（`GET …/list`、`GET …/detail`、`GET …/logs`、`GET …/schedules`、`GET …/statistics`）与 `POST …/retry` 对 MCP 开放；其余 HTTP 接口（其他写操作与 `GET …/statistics/sse` 长连接）schema 带 `'x-mcp-deny': true`，配合 `@kne/fastify-mcp` 不进入 MCP catalog / allowlist。
 
 ### 核心架构与流程
 
@@ -12,14 +12,17 @@ pending（待执行）
   ├→ manual：services.complete → success / failed
   └→ system：cron 触发 runner
         ↓
-      checkTimeout（检测 running / waiting 超时任务）
+      resetAll staleOnly（回收无心跳超过 recoverRunningTaskAfter 的 running）
+        ↓
+      checkTimeout（检测 running / waiting 超时任务；心跳中断的系统任务交给僵死回收）
         ↓
       claimPendingTasks（按优先级与 startTime 原子认领）
         ↓
       running（执行中）
         ├→ executor 正常完成 → handler → next task → success
-        ├→ executor 调用 next() → waiting
+        ├→ executor 调用 next() / 裸 return false → waiting（等外部 callback）
         ├→ executor 异常 → retry / failed
+        ├→ 无心跳超过 recoverRunningTaskAfter → 指数退避重试 / 超限 failed（超时）
         └→ waiting → processNext / callbackWithSignature → handler → next task → success / failed
 ```
 
@@ -52,6 +55,7 @@ pending（待执行）
 | 模式     | runnerType | 触发方式                     | 说明                          |
 | -------- | ---------- | ---------------------------- | ----------------------------- |
 | 系统自动 | `system`   | cron 定时调度 `runner`       | 按优先级和 startTime 自动执行 |
+| 周期创建 | `system`   | 任务声明的 `schedule` 节拍   | 每个节拍调用业务 `query`，按返回条目创建系统任务 |
 | 手动执行 | `manual`   | 用户通过 `complete` 接口完成 | 任务创建后等待人工操作        |
 
 #### 调度与恢复
@@ -72,7 +76,7 @@ pending（待执行）
 | 定时任务调度   | 基于 cron 表达式定时执行系统任务                                   |
 | 任务状态追踪   | 实时追踪进度、轮询结果                                             |
 | 异步回调支持   | 支持 `next` → `processNext`/`callback` 回调链路                    |
-| 日志记录       | 任务执行日志，最多保留 100 条                                      |
+| 日志记录       | 任务执行日志写入独立日志表，`GET …/logs` 按任务查询                |
 | 优先级与依赖   | 优先级排序 + 父子任务链式执行                                      |
 | 自动重试       | 指数退避重试策略                                                   |
 | 超时控制       | 全局执行超时和任务级超时均使用毫秒，超时自动标记 failed            |
@@ -80,6 +84,7 @@ pending（待执行）
 | 插件任务注册   | 插件可通过 `append` 注册自己的任务目录、脚本名、处理函数和错误处理 |
 | 链式任务       | 支持通过 `next` 声明后续任务，按当前输出创建下一任务               |
 | 统计面板       | 任务统计数据查询 + SSE 实时推送                                    |
+| 声明式周期任务 | 任务声明配置 `schedule` + `query`，按分钟到年或 cron 周期查询业务数据并创建任务，同一节拍去重；可声明 `source` 由插件缓存回源数据，业务变更时调用 `refreshSchedule` 回源并立即重建；每个目标的周期计划落表，可暂停 / 启动，过了结束时间自动结束 |
 
 ### 使用方法
 

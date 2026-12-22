@@ -7,13 +7,26 @@ module.exports = fp(async (fastify, options) => {
 
   const getRunningResetWhere = () => ({ status: 'running' });
 
+  // 执行中定期刷新 updatedAt 作心跳；超过 HEARTBEAT_GRACE_TIMES 个心跳周期未刷新视为心跳中断
+  const heartbeatMs = Math.min(Math.max(options.pollInterval || 10000, 5000), 30000);
+  const HEARTBEAT_GRACE_TIMES = 3;
+
+  const isHeartbeatLost = (task, now) => now - new Date(task.updatedAt || 0).getTime() > heartbeatMs * HEARTBEAT_GRACE_TIMES;
+
+  const isOverTaskTimeout = (task, now) => task.timeout > 0 && task.startedAt != null && now - new Date(task.startedAt).getTime() > task.timeout;
+
+  /**
+   * 僵死判定：无心跳超过 recoverRunningTaskAfter；或已超过任务 timeout 且心跳中断（checkTimeout 不判这类任务，须在此衔接，避免卡在 running 直到窗口结束）。
+   * recoverRunningTaskAfter 为 0 表示禁用僵死回收
+   */
   const isStaleRunningTask = (task, now = Date.now()) => {
     if (!task || task.status !== 'running') return false;
-    if (task.startedAt == null) return true;
     const recoverAfter = context.resolveRecoverRunningTaskAfter(task);
-    if (recoverAfter === 0) return true;
+    if (recoverAfter === 0) return false;
+    if (task.startedAt == null) return true;
     const updatedAt = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
-    return now - updatedAt >= recoverAfter;
+    if (now - updatedAt >= recoverAfter) return true;
+    return task.runnerType === 'system' && isOverTaskTimeout(task, now) && isHeartbeatLost(task, now);
   };
 
   /** 全量重置：running → pending。僵死回收：无心跳超时 → 指数退避重试，超限则 failed（超时） */
@@ -25,7 +38,8 @@ module.exports = fp(async (fastify, options) => {
 
     const candidates = await models.task.findAll({ where: getRunningResetWhere(props) });
     const now = Date.now();
-    let affectedCount = 0;
+    let retriedCount = 0;
+    let failedCount = 0;
 
     for (const task of candidates) {
       if (!isStaleRunningTask(task, now)) continue;
@@ -33,13 +47,16 @@ module.exports = fp(async (fastify, options) => {
       const policy = context.resolveRecoverRunningPolicy(task);
       const currentRetryCount = (task.retryCount || 0) + 1;
       const elapsed = task.updatedAt ? now - new Date(task.updatedAt).getTime() : null;
-      const timeoutHint = `无心跳已超过 ${policy.after}ms${elapsed != null ? `（实际 ${elapsed}ms）` : ''}`;
+      const timeoutHint = elapsed != null && elapsed < policy.after ? `已执行超过设定的 ${task.timeout}ms 且无心跳 ${elapsed}ms` : `无心跳已超过 ${policy.after}ms${elapsed != null ? `（实际 ${elapsed}ms）` : ''}`;
+      // 只回收读取后没有再刷新心跳的任务，避免并发心跳刷新后仍被误判僵死
+      const where = task.updatedAt ? { updatedAt: { [Op.lte]: task.updatedAt } } : {};
 
       if (currentRetryCount <= policy.maxRetries) {
         const backoffDelay = policy.baseDelay * Math.pow(2, currentRetryCount - 1);
         const scheduled = await context.updateTaskByStatus({
           task,
           allowedStatuses: ['running'],
+          where,
           updateData: {
             status: 'pending',
             retryCount: currentRetryCount,
@@ -49,7 +66,7 @@ module.exports = fp(async (fastify, options) => {
           }
         });
         if (scheduled) {
-          affectedCount += 1;
+          retriedCount += 1;
           fastify.log.info(`任务 ${task.id} 无心跳超时回收，第 ${currentRetryCount} 次重试，${backoffDelay}ms 后执行`);
         }
         continue;
@@ -58,15 +75,20 @@ module.exports = fp(async (fastify, options) => {
       const failed = await context.failTask({
         task,
         error: `任务超时：${timeoutHint}，已超过最大重试次数(${policy.maxRetries})`,
+        allowedStatuses: ['running'],
+        where,
         updateData: { retryCount: currentRetryCount, completedAt: new Date(now) }
       });
       if (failed) {
-        affectedCount += 1;
+        failedCount += 1;
         fastify.log.warn(`任务 ${task.id} 无心跳超时且重试耗尽（窗口 ${policy.after}ms），标记 failed`);
       }
     }
 
-    return affectedCount;
+    if (retriedCount + failedCount > 0) {
+      fastify.log.info(`本轮回收 ${retriedCount + failedCount} 个无心跳 running 任务：${retriedCount} 个重新排队为 pending，${failedCount} 个标记 failed`);
+    }
+    return retriedCount + failedCount;
   };
 
   const claimTask = async (task, { allowChild = false } = {}) => {
@@ -115,8 +137,7 @@ module.exports = fp(async (fastify, options) => {
         timeoutTimer = setTimeout(() => reject(new Error(`任务执行超时(${ms}ms)`)), ms);
       });
 
-    // 执行中定期刷新 updatedAt 作心跳。注意：Sequelize Model.update({ updatedAt }) 会被忽略（affected=0），须实例 changed+save
-    const heartbeatMs = Math.min(Math.max(options.pollInterval || 10000, 5000), 30000);
+    // 注意：Sequelize Model.update({ updatedAt }) 会被忽略（affected=0），须实例 changed+save
     const touchHeartbeat = async () => {
       const row = await models.task.findByPk(task.id);
       if (!row || row.status !== 'running') return;
@@ -214,10 +235,9 @@ module.exports = fp(async (fastify, options) => {
       }
     });
 
-    const tasksToFail = timedOutTasks.filter(task => {
-      const elapsed = now.getTime() - new Date(task.startedAt).getTime();
-      return elapsed > task.timeout;
-    });
+    // 心跳中断的系统任务交给僵死回收（超时即回收，按策略重试或 failed），不在这里按总时长直接判失败
+    const isLeftToRecovery = task => task.status === 'running' && task.runnerType === 'system' && context.resolveRecoverRunningTaskAfter(task) > 0 && isHeartbeatLost(task, now.getTime());
+    const tasksToFail = timedOutTasks.filter(task => isOverTaskTimeout(task, now.getTime()) && !isLeftToRecovery(task));
 
     if (tasksToFail.length === 0) return;
 
@@ -284,13 +304,9 @@ module.exports = fp(async (fastify, options) => {
   };
 
   const runner = async () => {
+    // 先回收无心跳僵死 running（仅 onReady 不够：进程中途挂掉后不会再等下次启动），再按任务 timeout 检查超时
+    await resetAll({ staleOnly: true });
     await checkTimeout();
-
-    // 周期回收无心跳僵死 running（仅 onReady 不够：进程中途挂掉后不会再等下次启动）
-    const recoveredCount = await resetAll({ staleOnly: true });
-    if (recoveredCount > 0) {
-      fastify.log.info(`本轮回收 ${recoveredCount} 个无心跳 running 任务为 pending`);
-    }
 
     const runningTaskCount = await models.task.count({
       where: {

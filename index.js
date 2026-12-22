@@ -27,6 +27,10 @@ module.exports = fp(
         recoverRunningTasksOnStart: true,
         /** 执行异常重试基础延迟（毫秒），实际延迟 = retryBaseDelay * 2^(retryCount-1) */
         retryBaseDelay: 5000,
+        /** 启动后按任务声明里的 schedule 周期调用 query 创建任务；关闭后可手动调用 services.scheduleTick */
+        scheduleOnStart: true,
+        /** 周期任务回源缓存：已注册 fastify.KVCache 时直接复用；否则传入时按 @kne/fastify-kv-cache 参数注册（全局唯一） */
+        kvCache: null,
         getUserModel: () => {
           return fastify.account.models.user;
         },
@@ -53,6 +57,10 @@ module.exports = fp(
       options.dirs = [options.dir, ...options.dirs];
     }
 
+    if (!fastify.hasDecorator('KVCache') && options.kvCache) {
+      await fastify.register(require('@kne/fastify-kv-cache'), options.kvCache);
+    }
+
     fastify.register(require('@kne/fastify-statistics'), {
       dbTableNamePrefix: options.dbTableNamePrefix,
       name: `${options.name}Statistics`
@@ -77,6 +85,11 @@ module.exports = fp(
 
     fastify.register(
       require('fastify-plugin')(async fastify => {
+        if (options.scheduleOnStart) {
+          fastify.addHook('onReady', async () => {
+            fastify[options.name].services.startSchedules();
+          });
+        }
         if (options.cronTime) {
           fastify.cron.createJob({
             cronTime: options.cronTime,

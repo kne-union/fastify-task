@@ -4,6 +4,9 @@ const path = require('node:path');
 const createTestContext = () => {
   let fastify;
   let taskData = [];
+  let logData = [];
+  let logIdCounter = 1;
+  let planData = [];
   let taskIdCounter = 1;
 
   const mockUserModel = {
@@ -209,7 +212,7 @@ const createTestContext = () => {
 
         return results.slice(0, limit);
       },
-      findAndCountAll: async ({ where, offset, limit, order }) => {
+      findAndCountAll: async ({ where, offset, limit, order, attributes }) => {
         let results = taskData;
         if (where) {
           results = taskData.filter(t => matchWhere(t, where, Op));
@@ -227,8 +230,10 @@ const createTestContext = () => {
           });
         }
 
+        const rows = results.slice(offset, offset + limit);
+        const exclude = attributes?.exclude || [];
         return {
-          rows: results.slice(offset, offset + limit),
+          rows: exclude.length > 0 ? rows.map(row => Object.fromEntries(Object.entries(row).filter(([key]) => !exclude.includes(key)))) : rows,
           count: results.length
         };
       },
@@ -283,6 +288,38 @@ const createTestContext = () => {
     };
 
     const mockTaskModel = createMockTaskModel(Op);
+    const mockLogModel = {
+      create: async data => {
+        const row = { id: `log-${logIdCounter++}`, message: null, data: null, ...data, createdAt: new Date(), updatedAt: new Date() };
+        logData.push(row);
+        return row;
+      },
+      findAndCountAll: async ({ where, offset = 0, limit }) => {
+        const results = logData.filter(row => matchWhere(row, where, Op)).sort((a, b) => b.createdAt - a.createdAt || logData.indexOf(b) - logData.indexOf(a));
+        return { rows: results.slice(offset, limit == null ? undefined : offset + limit), count: results.length };
+      }
+    };
+
+    const mockSchedulePlanModel = {
+      findAll: async ({ where, limit } = {}) => {
+        const rows = planData.filter(row => matchWhere(row, where, Op));
+        return limit == null ? rows : rows.slice(0, limit);
+      },
+      create: async data => {
+        const row = {
+          id: `plan-${planData.length + 1}`,
+          targetType: null,
+          targetId: null,
+          status: 'running',
+          ...data,
+          createdAt: new Date(),
+          updatedAt: new Date()
+        };
+        row.update = async values => Object.assign(row, values, { updatedAt: new Date() });
+        planData.push(row);
+        return row;
+      }
+    };
 
     // 模拟 sequelize
     app.decorate('sequelize', {
@@ -388,7 +425,7 @@ const createTestContext = () => {
 
     app.decorate('task', {
       options: taskOptions,
-      models: { task: mockTaskModel },
+      models: { task: mockTaskModel, log: mockLogModel, schedulePlan: mockSchedulePlanModel },
       services: {},
       controllers: {}
     });
@@ -415,6 +452,9 @@ const createTestContext = () => {
   const reset = () => {
     taskData = [];
     taskIdCounter = 1;
+    logData = [];
+    logIdCounter = 1;
+    planData = [];
   };
 
   const restore = () => {

@@ -1,7 +1,7 @@
 name: Unit Test
 on:
   pull_request:
-    branches: [master]
+    branches: [master, 'release/*']
 jobs:
   test:
     uses: kne-union/actions/.github/workflows/node-test.yml@master

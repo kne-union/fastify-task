@@ -43,8 +43,8 @@ describe('@kne/fastify-task - OpenAPI 文档完整性', function () {
       if (!(schema.tags && schema.tags.length)) missing.push(`${name} tags`);
       if (!schema.summary) missing.push(`${name} summary`);
       if (!(schema.response && schema.response[200] && schema.response[200].description)) missing.push(`${name} response`);
-      // list / retry 对 MCP 开放；其余任务管理与外部回调禁入 catalog
-      const mcpOpen = /\/(list|retry)$/.test(route.url);
+      // 查询接口（GET，SSE 长连接除外）对 MCP 开放；其余任务管理与外部回调禁入 catalog
+      const mcpOpen = (route.method === 'GET' && !route.url.endsWith('/sse')) || route.url.endsWith('/retry');
       if (mcpOpen && schema['x-mcp-deny'] === true) missing.push(`${name} must-not-x-mcp-deny`);
       if (!mcpOpen && schema['x-mcp-deny'] !== true) missing.push(`${name} x-mcp-deny`);
       checkProps(`${name} body`, schema.body);
@@ -52,7 +52,7 @@ describe('@kne/fastify-task - OpenAPI 文档完整性', function () {
       checkProps(`${name} params`, schema.params);
     });
     await fastify.close();
-    expect(taskRoutes.length).to.equal(10);
+    expect(taskRoutes.length).to.equal(15);
     expect(missing).to.deep.equal([]);
   });
 });
